@@ -66,8 +66,12 @@ def get_condor_job_id(job_ad_path: str) -> str:
     return ids['ClusterId'] + '.' + ids.get('ProcId', '0')
 
 
-def verify_condor() -> None:
+def verify_condor(skip_check: bool = False) -> None:
     """Exit unless running under HTCondor; log the user and job id to syslog."""
+    if skip_check:
+        # Leave a record in syslog of every bypass, since only NMRbox admins are permitted to use it
+        logger.warning('user=%s bypassed the HTCondor check with --admin-skip-condor-check', getpass.getuser())
+        return
     job_ad = os.environ.get('_CONDOR_JOB_AD')
     logger.debug('Checking HTCondor environment: _CONDOR_JOB_AD=%r', job_ad)
     if not job_ad:
@@ -292,6 +296,11 @@ if __name__ == "__main__":
     advanced.add_argument("--singularity-container", action="store",
                           default=os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alphafold.sif'),
                           help=argparse.SUPPRESS)
+    # NMRbox ADMIN USE ONLY. Hidden option that bypasses the requirement to run AlphaFold from HTCondor, for admins
+    # testing a build or diagnosing a problem outside a job. Using it as an NMRbox user is a violation of NMRbox
+    # policy, and every use is logged to syslog.
+    advanced.add_argument('--admin-skip-condor-check', dest='admin_skip_condor_check', action='store_true',
+                          default=False, help=argparse.SUPPRESS)
     advanced.add_argument('-f', '--force', dest='force', action='store_true', default=False,
                           help='Try to run even if no GPU is detected, or the memory is deemed insufficient. Not '
                                'recommended, as either failure or extremely long run times are expected.')
@@ -319,7 +328,7 @@ if __name__ == "__main__":
 
     setup_logging(args.loglevel)
 
-    verify_condor()
+    verify_condor(skip_check=args.admin_skip_condor_check)
 
     # Get absolute paths
     args.singularity_container = abspath(args.singularity_container)
