@@ -22,6 +22,9 @@ From: conda_base_alphafold.sif
     cd /opt
     pip3 install --upgrade pip
     pip3 install -r alphafold/requirements.txt
+    # requirements.txt asks for openmm[cuda12]==8.2.0, but OpenMM 8.2.0 has no "cuda12" extra (it first appears after
+    # 8.3.1), so pip installs OpenMM without its CUDA platform and GPU relax fails. Install the CUDA plugin directly.
+    pip3 install OpenMM-CUDA-12==8.2.0
     pip3 install --upgrade jax==0.4.26 jaxlib==0.4.26+cuda12.cudnn89 -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
 
     # The NGC CUDA compat check (/etc/shinit_v2) runs during the build and, on a GPU build host, leaves behind
