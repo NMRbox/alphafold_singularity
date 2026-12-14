@@ -1,22 +1,32 @@
 Bootstrap: localimage
 From: conda_base_alphafold.sif
 
-# Build instructions from
-# https://github.com/kalininalab/alphafold_non_docker
+# Follows docker/Dockerfile from the AlphaFold commit pinned in conda_base_alphafold.def,
+# except that the CUDA toolkit comes from the NGC base image.
 
 %files
     launcher.sh /opt/launcher.sh
     test_gpu.sh /opt/test_gpu.sh
-    requirements.txt /opt/alphafold/requirements.txt
 
 %post
     . /opt/miniconda3/etc/profile.d/conda.sh
     conda activate alphafold
-    conda install -y -c conda-forge openmm==7.7.0 pdbfixer==1.8.1 cudnn==8.9.7.29
+
+    # jaxlib's "+cuda12.cudnn89" wheel uses the CUDA toolkit from the NGC base image, but needs cuDNN 8.9, and the
+    # base image only has cuDNN 9. cuda-version pins the CUDA 12 build of cudnn; without it conda picks the CUDA 11
+    # build, which brings CUDA 11 libraries into the env. launcher.sh puts the env's lib directory on LD_LIBRARY_PATH.
+    conda install -y -c conda-forge cudnn==8.9.7.29 cuda-version=12.4
     conda install -y -c bioconda hmmer==3.4 hhsuite==3.3.0 kalign2==2.04
 
+    # OpenMM and PDBFixer now come from PyPI via AlphaFold's requirements.txt
     cd /opt
-    pip3 install --upgrade wheel pip setuptools
+    pip3 install --upgrade pip
     pip3 install -r alphafold/requirements.txt
-    pip3 install tensorflow==2.16.1 # https://www.tensorflow.org/install/pip#step-by-step_instructions
-    pip3 install --upgrade jax==0.4.28 jaxlib==0.4.28+cuda12.cudnn89 -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
+    pip3 install --upgrade jax==0.4.26 jaxlib==0.4.26+cuda12.cudnn89 -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
+
+    # The NGC CUDA compat check (/etc/shinit_v2) runs during the build and, on a GPU build host, leaves behind
+    # a compat/lib -> lib.real symlink and a .<driver>.<host>.checked marker. The image is read-only at runtime,
+    # so the check can't undo that, and the forward-compat libcuda would then always come first on
+    # LD_LIBRARY_PATH, which breaks hosts whose driver is newer than it. Remove both so the check runs on
+    # each host at runtime. This must stay the last step of %post.
+    rm -f /usr/local/cuda/compat/lib /usr/local/cuda/compat/.*.checked

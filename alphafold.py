@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.8
+#!/usr/bin/env python3
 
 import argparse
 import csv
@@ -19,10 +19,28 @@ from typing import Union
 logger = logging.getLogger('alphafold')
 
 
-def setup_logging(level:int) -> None:
-    logging.basicConfig(level=level)
+class QuietSysLogHandler(logging.handlers.SysLogHandler):
+    """SysLogHandler that never prints tracebacks; a syslog problem shouldn't clutter or interrupt a run."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        pass
+
+
+def setup_logging(level: str) -> None:
+    """Log to stderr at the requested level, and always send INFO and above to syslog."""
+    console = logging.StreamHandler()
+    console.setLevel(level)
+    console.setFormatter(logging.Formatter('%(levelname)s:%(name)s:%(message)s'))
+    logger.addHandler(console)
+    # The logger itself must pass INFO through, or the syslog handler never sees the usage records
+    logger.setLevel(min(console.level, logging.INFO))
+    logger.propagate = False
+    # Python 3.11+ only connects to /dev/log when logging, so check for it here to be able to warn
+    if not os.path.exists('/dev/log'):
+        print('Warning: unable to open syslog: /dev/log does not exist', file=sys.stderr)
+        return
     try:
-        syslog = logging.handlers.SysLogHandler(address='/dev/log')
+        syslog = QuietSysLogHandler(address='/dev/log')
         syslog.setLevel(logging.INFO)
         syslog.setFormatter(logging.Formatter('alphafold[%(process)d]: %(message)s'))
         logger.addHandler(syslog)
@@ -198,12 +216,6 @@ def run(arguments):
     command = ['singularity', 'exec', '--nv', '-B', arguments.database, '-B',
                arguments.output, '-B', arguments.FASTA_file]
 
-    # Map the system cuda into the container
-    if args.cuda_dir:
-        if not os.path.isdir(args.cuda_dir):
-            raise IOError('The specified CUDA library directory does not exist.')
-        command.extend(['-B', f'{args.cuda_dir}:/usr/local/cuda'])
-
     # Determine the template directory path - and add it to the singularity mounts if necessary
     if not arguments.template_mmcif_dir:
         arguments.template_mmcif_dir = os.path.join(arguments.database, 'pdb_mmcif/mmcif_files')
@@ -259,22 +271,24 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", "-o", action="store", default=".", dest='output',
                         help='The path where the output data should be stored. Defaults to the current directory.')
     parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help="Be verbose.")
-    parser.add_argument('--version', action='version', version='%(prog)s 2.3.2')
+    parser.add_argument('--version', action='version', version='%(prog)s 2.3.2.2 (AlphaFold main c77e5d2)')
     parser.add_argument('FASTA_file', action="store", help='The FASTA file to use for the calculation.')
-    parser.add_argument('-l', '--loglevel', default='WARN', help="Python logging level")
+    parser.add_argument('-l', '--loglevel', default='WARNING', type=str.upper,
+                        choices=['DEBUG', 'INFO', 'WARNING', 'WARN', 'ERROR', 'CRITICAL'],
+                        help="Python logging level")
 
     advanced = parser.add_argument_group('advanced options')
     advanced.add_argument("--custom-config-file", action="store",
-                          help='Completely replace the standard AlphaFold run configuration file with your own configuration file.'
-                               'Provide a path to a configuration file to use rather than the standard one.')
+                          help='Completely replace the standard AlphaFold run configuration file with your own configuration file. '
+                               'Provide a path to a configuration file to use rather than the standard one. It must be '
+                               'based on alphafold/model/config.py from AlphaFold commit c77e5d2; the format has changed '
+                               'since the v2.3.2 release.')
     advanced.add_argument('--gpu-relax', dest='gpu_relax', action='store_true', help=argparse.SUPPRESS)
     advanced.add_argument('--no-gpu-relax', dest='gpu_relax', action='store_false', help=argparse.SUPPRESS)
     advanced.set_defaults(gpu_relax=None)
     advanced.add_argument("-d", "--database", action="store", default=None,
                           help='The path to the AlphaFold database to use for the calculation. '
                                'Defaults to the parent directory of the Singularity container.')
-    advanced.add_argument("--cuda-dir", dest='cuda_dir', action="store", default='/usr/local/cuda',
-                          help='The path to the CUDA library to use. Defaults to /usr/local/cuda.')
     advanced.add_argument("--singularity-container", action="store",
                           default=os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alphafold.sif'),
                           help=argparse.SUPPRESS)
@@ -318,7 +332,7 @@ if __name__ == "__main__":
     if args.custom_config_file:
         args.custom_config_file = abspath(args.custom_config_file)
 
-    logger.info('Selections: database=%s cuda_dir=%s singularity_container=%s output=%s',
-                args.database, args.cuda_dir, args.singularity_container, args.output)
+    logger.info('Selections: database=%s singularity_container=%s output=%s',
+                args.database, args.singularity_container, args.output)
 
     run(args)

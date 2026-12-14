@@ -2,25 +2,31 @@ Bootstrap: localimage
 From: base.sif
 
 %post
+    # Newer conda releases require accepting the Anaconda channel terms of service before they will install anything
+    export CONDA_PLUGINS_AUTO_ACCEPT_TOS=yes
+
     # miniconda setup
     cd /opt/
     wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-$(uname -p).sh && bash Miniconda3-latest-Linux-$(uname -p).sh -b -p /opt/miniconda3
     . /opt/miniconda3/etc/profile.d/conda.sh
 
-    # These lines are to ensure that python3.8 for arm is available
     conda config --add channels bioconda
     conda config --add channels conda-forge
     conda config --set channel_priority strict
-    conda update --all
+    conda update -y --all
 
-    conda create --name alphafold python==3.10
-    conda update -n base conda
+    # Python 3.11 matches upstream's Dockerfile
+    conda create -y --name alphafold python==3.11
+    conda update -y -n base conda
 
     # alphafold setup
+    # There have been no AlphaFold 2 releases since v2.3.2, but main has had fixes and dependency updates since.
+    # Pin the commit so rebuilding this stage doesn't silently pick up whatever main is at the time.
+    # When changing this, compare alphafold.def against the new commit's docker/Dockerfile and requirements.txt.
+    alphafold_commit="c77e5d2a8961d1a353632c462914ff0a32a950f6" # main, 2026-04-22
     cd /opt/
-    git clone https://github.com/deepmind/alphafold.git #--branch v2.3.2
-#    cd alphafold
-#    git checkout 6a3af1adb3bbbc53562da100e3819b2fc882f915
-    alphafold_path="/opt/alphafold"
+    git clone https://github.com/deepmind/alphafold.git
+    cd alphafold
+    git checkout "$alphafold_commit"
     cd /opt
     wget -q -P alphafold/alphafold/common/ https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt

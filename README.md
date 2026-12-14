@@ -8,13 +8,17 @@ Build instructions from [non-docker setting](https://github.com/kalininalab/alph
 
 ## Build container
 ```
-# build base container
-sudo /usr/software/singularity/bin/singularity build base.sif base.def
-# build intermediate container
-sudo /usr/software/singularity/bin/singularity build conda_base_alphafold.sif conda_base_alphafold.def
-# build package-specific container
-sudo /usr/software/singularity/bin/singularity build alphafold.sif alphafold.def
+./build.sh
 ```
+This builds three images in turn: `base.sif` (the NGC TensorFlow image, which provides the CUDA toolkit),
+`conda_base_alphafold.sif` (conda and the AlphaFold source), and `alphafold.sif`. After changing only
+`alphafold.def`, just rebuild the last stage: `singularity build alphafold.sif alphafold.def`.
+
+The AlphaFold source is pinned to a commit in `conda_base_alphafold.def`. There have been no AlphaFold 2 releases
+since v2.3.2, so this is a commit from main, which carries fixes and dependency updates made since that release.
+When changing the pin, compare `alphafold.def` with that commit's `docker/Dockerfile` and `requirements.txt`.
+
+To check that an image can see the GPU: `singularity exec --nv alphafold.sif /opt/test_gpu.sh`
 
 ## Run AlphaFold
 ```
@@ -23,7 +27,10 @@ sudo /usr/software/singularity/bin/singularity build alphafold.sif alphafold.def
 
 ### Notes
 
-* The alphafold.py run script has no requirements and should run in vanilla python 3.8.
-* The run script allows customizing the database location and max_template_date. Call with `-h` to see usage information.
+* The alphafold.py run script needs only the Python 3 standard library.
+* It must be run from an HTCondor job; it logs the user and job ID to syslog.
+* The database defaults to the directory containing the container. Call with `-h` to see all options.
 * By default, this uses the `monomer` model for monomers and the `multimer` model for multimers,
   and uses the `full_dbs` option for better quality results. For more details, see https://github.com/deepmind/alphafold#running-alphafold
+* The container brings its own CUDA toolkit; only the NVIDIA driver comes from the host (via `--nv`).
+  Don't bind the host's CUDA directory over `/usr/local/cuda` in the container.
