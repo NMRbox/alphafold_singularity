@@ -1,6 +1,9 @@
 Bootstrap: localimage
 From: base.sif
 
+%files
+    stereo_chemical_props.txt /opt/stereo_chemical_props.txt
+
 %post
     # Newer conda releases require accepting the Anaconda channel terms of service before they will install anything
     export CONDA_PLUGINS_AUTO_ACCEPT_TOS=yes
@@ -15,8 +18,10 @@ From: base.sif
     conda config --set channel_priority strict
     conda update -y --all
 
-    # Python 3.11 matches upstream's Dockerfile
-    conda create -y --name alphafold python==3.11
+    # Python 3.11 matches upstream's Dockerfile. Pin the env to CPython: otherwise a later install can let the solver
+    # "upgrade" python to a GraalPy build, which has no ssl module, so pip can't download anything.
+    conda create -y --name alphafold "python=3.11.*=*_cpython"
+    echo "python 3.11.* *_cpython" > /opt/miniconda3/envs/alphafold/conda-meta/pinned
     conda update -y -n base conda
 
     # alphafold setup
@@ -28,5 +33,6 @@ From: base.sif
     git clone https://github.com/deepmind/alphafold.git
     cd alphafold
     git checkout "$alphafold_commit"
-    cd /opt
-    wget -q -P alphafold/alphafold/common/ https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt
+    # Upstream downloads this from git.scicore.unibas.ch (OpenStructure, commit 7102c636), and the build
+    # fails whenever that server is unreachable. The copy in this repo came from that URL (see README).
+    mv /opt/stereo_chemical_props.txt /opt/alphafold/alphafold/common/

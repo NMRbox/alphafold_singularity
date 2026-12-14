@@ -18,6 +18,10 @@ The AlphaFold source is pinned to a commit in `conda_base_alphafold.def`. There 
 since v2.3.2, so this is a commit from main, which carries fixes and dependency updates made since that release.
 When changing the pin, compare `alphafold.def` with that commit's `docker/Dockerfile` and `requirements.txt`.
 
+`stereo_chemical_props.txt` is from OpenStructure (LGPL-3.0), commit 7102c636, which upstream's Dockerfile downloads
+from `git.scicore.unibas.ch`. Builds failed when that server was unreachable, so the file is kept here instead
+(SHA-256 `24510899eeb49167cffedec8fa45363a4d08279c0c637a403b452f7d0ac09451`).
+
 To check that an image can see the GPU: `singularity exec --nv alphafold.sif /opt/test_gpu.sh`
 
 ## Run AlphaFold

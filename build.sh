@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Stop at the first failed stage; otherwise later stages build on top of a stale image from an earlier build
+set -e
+
 mkdir -p singularity/cache
 mkdir -p singularity/tmp
 
