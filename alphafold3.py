@@ -137,7 +137,7 @@ def get_gpu_information() -> GPUInfo:
             logger.debug('No GPUs reported; using CPU placeholder')
             available_gpus.append(GPUInfo())
 
-        # Check that they have a GPU (or proceed with CPU if override turned on)
+        # Find the GPU this job was assigned
         try:
             logger.debug('CUDA_VISIBLE_DEVICES=%r', os.environ.get('CUDA_VISIBLE_DEVICES'))
             gpu_in_use = os.environ['CUDA_VISIBLE_DEVICES'].split(',')[0].strip()
@@ -222,9 +222,12 @@ def check_gpu_works() -> List[str]:
 
 
 def check_gpu_requirements(gpu_info: GPUInfo, force: bool) -> None:
-    """Exit with an explanation if the GPU isn't suitable for running inference, unless force is set."""
+    """Exit with an explanation if the GPU isn't suitable for running inference.
+
+    Inference never runs on the CPU, so a GPU is always required. Setting force skips all the other checks.
+    """
     logger.debug('GPU check: %s force=%s', gpu_info, force)
-    if not force and gpu_info.name == 'CPU':
+    if gpu_info.name == 'CPU':
         print('AlphaFold 3 requires a GPU and none was detected - please re-run on a machine with a GPU.')
         sys.exit(2)
 
@@ -593,8 +596,9 @@ if __name__ == "__main__":
     advanced.add_argument('--admin-skip-condor-check', dest='admin_skip_condor_check', action='store_true',
                           default=False, help=argparse.SUPPRESS)
     advanced.add_argument('-f', '--force', dest='force', action='store_true', default=False,
-                          help='Try to run even if no GPU is detected, or the memory is deemed insufficient. Not '
-                               'recommended, as either failure or extremely long run times are expected.')
+                          help='Try to run even if the GPU has too little free memory, is too old, or fails the check '
+                               'that it works. Not recommended, as either failure or extremely long run times are '
+                               'expected. Inference always requires a GPU.')
 
     alphafold_group = parser.add_argument_group('advanced AlphaFold 3 pass-through options')
     alphafold_group.add_argument("--max_template_date", action="store", default=None,
