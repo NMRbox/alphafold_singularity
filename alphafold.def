@@ -27,6 +27,11 @@ From: conda_base_alphafold.sif
     pip3 install OpenMM-CUDA-12==8.2.0
     pip3 install --upgrade jax==0.4.26 jaxlib==0.4.26+cuda12.cudnn89 -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
 
+    # The NGC image also runs its CUDA compat check (/etc/shinit_v2) from Singularity's env scripts, but Singularity's
+    # built-in shell can't parse it, so it only prints "not a valid test operator" errors. Remove that hook. The check
+    # still runs in launcher.sh and test_gpu.sh, because bash loads it through BASH_ENV (/etc/bash.bashrc).
+    rm -f /.singularity.d/env/20-nvidia-cuda-compat.sh
+
     # The NGC CUDA compat check (/etc/shinit_v2) runs during the build and, on a GPU build host, leaves behind
     # a compat/lib -> lib.real symlink and a .<driver>.<host>.checked marker. The image is read-only at runtime,
     # so the check can't undo that, and the forward-compat libcuda would then always come first on
