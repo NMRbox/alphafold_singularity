@@ -265,6 +265,11 @@ def run(arguments):
 
     os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = '4.0'
     os.environ['TF_FORCE_UNIFIED_MEMORY'] = '1'
+    if not arguments.force:
+        # Without this, JAX silently runs inference on the CPU if it can't initialize the GPU. Listing the platforms
+        # makes it raise an error instead, and puts inference on the first one. "cpu" must stay in the list because
+        # AlphaFold's relaxation code explicitly asks for JAX's CPU backend.
+        os.environ['JAX_PLATFORMS'] = 'cuda,cpu'
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvp('singularity', command)
