@@ -30,5 +30,8 @@ When deployed, the script lives in the AlphaFold 3 database directory, next to `
 directory containing the model parameters. For testing, copy `alphafold3.ini.example` to `alphafold3.ini` (or pass
 `--config`) to point at a different container, database, and model directory. Run with `-h` for all options.
 
+The script must be run from an HTCondor job, and logs the user and job ID to syslog. Before running inference it checks
+that the job's GPU actually works, and exits with an explanation if it doesn't; `--force` skips this check.
+
 The script picks GPU-appropriate settings automatically: unified memory on GPUs with less than 80GB of memory, and
 the XLA attention implementation (plus the required `XLA_FLAGS`) on pre-Ampere GPUs such as the V100.
