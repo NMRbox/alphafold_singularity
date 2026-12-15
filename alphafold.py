@@ -5,15 +5,17 @@ import csv
 import dataclasses
 import datetime
 import getpass
+import json
 import logging
 import logging.handlers
 import os
 import re
+import socket
 import subprocess
 import sys
 from io import StringIO
 from os.path import abspath
-from typing import Union
+from typing import List, Union
 
 
 logger = logging.getLogger('alphafold')
@@ -140,6 +142,63 @@ def get_gpu_information() -> GPUInfo:
         return GPUInfo()
 
 
+# Run in a separate process by check_gpu_works(). Starts CUDA on each visible GPU, as JAX will, and prints a JSON list of
+# the problems found, or an empty list if at least one GPU works.
+CUDA_PROBE = """
+import ctypes, json, sys
+try:
+    cuda = ctypes.CDLL('libcuda.so.1')
+except OSError as e:
+    sys.exit(str(e))
+
+def describe(code):
+    name, text = ctypes.c_char_p(), ctypes.c_char_p()
+    cuda.cuGetErrorName(code, ctypes.byref(name))
+    cuda.cuGetErrorString(code, ctypes.byref(text))
+    return f"{(name.value or b'CUDA error').decode()} ({(text.value or str(code).encode()).decode()})"
+
+def finish(problems):
+    print(json.dumps(problems))
+    sys.exit(0)
+
+count = ctypes.c_int()
+code = cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count))
+if code:
+    finish([describe(code)])
+if count.value == 0:
+    finish(['CUDA found no GPUs'])
+problems = []
+for i in range(count.value):
+    device, context = ctypes.c_int(), ctypes.c_void_p()
+    name, bus_id = ctypes.create_string_buffer(100), ctypes.create_string_buffer(32)
+    code = cuda.cuDeviceGet(ctypes.byref(device), i)
+    if not code:
+        cuda.cuDeviceGetName(name, 100, device)
+        cuda.cuDeviceGetPCIBusId(bus_id, 32, device)
+        code = cuda.cuDevicePrimaryCtxRetain(ctypes.byref(context), device)
+    if not code:
+        finish([])
+    problems.append(f'{name.value.decode()} at {bus_id.value.decode()}: {describe(code)}')
+finish(problems)
+"""
+
+
+def check_gpu_works() -> List[str]:
+    """Try to start CUDA on the GPU(s) this job can use. Returns the problems if none work, otherwise an empty list.
+
+    nvidia-smi still lists GPUs that can't run anything, such as one with an uncorrectable memory error. If the check
+    itself can't run, this returns an empty list, and JAX will raise an error if the GPU really doesn't work.
+    """
+    try:
+        result = subprocess.run([sys.executable, '-c', CUDA_PROBE], capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return ['CUDA did not respond within 2 minutes']
+    logger.debug('CUDA check: exit code %s, stdout=%r, stderr=%r', result.returncode, result.stdout, result.stderr)
+    if result.returncode != 0:
+        return []
+    return json.loads(result.stdout)
+
+
 def read_fasta(file_path):
     with open(file_path, 'r') as fp:
         name, seq = None, []
@@ -180,6 +239,19 @@ def run(arguments):
               'Most likely this means that another user is already using this GPU. Please try again on another '
               'machine. Available machines: https://nmrbox.org/hardware#details')
         sys.exit(3)
+
+    # Check that the GPU actually works, so that users get a clear message rather than a traceback from JAX
+    if not arguments.force:
+        gpu_problems = check_gpu_works()
+        if gpu_problems:
+            hostname = socket.gethostname()
+            logger.info('user=%s GPU not working on %s: %s', getpass.getuser(), hostname, '; '.join(gpu_problems))
+            print(f'The GPU assigned to this job on {hostname} is not working, so AlphaFold cannot run on it. This is a '
+                  f'problem with the machine, not with your input. Please try again on another machine, and report this '
+                  f'message to NMRbox support so that the GPU can be fixed.')
+            for problem in gpu_problems:
+                print(f'  {problem}')
+            sys.exit(4)
 
     # Only use GPU relaxation on the A100
     if arguments.gpu_relax is None:
