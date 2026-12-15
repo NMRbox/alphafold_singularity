@@ -221,6 +221,40 @@ def check_gpu_works() -> List[str]:
     return json.loads(result.stdout)
 
 
+def check_gpu_requirements(gpu_info: GPUInfo, force: bool) -> None:
+    """Exit with an explanation if the GPU isn't suitable for running inference, unless force is set."""
+    logger.debug('GPU check: %s force=%s', gpu_info, force)
+    if not force and gpu_info.name == 'CPU':
+        print('AlphaFold 3 requires a GPU and none was detected - please re-run on a machine with a GPU.')
+        sys.exit(2)
+
+    # Check that there is enough free GPU RAM to run
+    if not force and gpu_info.memory_free < 10000:
+        print('AlphaFold 3 requires a large amount of GPU ram available, and this machine has less than 10GB free. '
+              'Most likely this means that another user is already using this GPU. Please try again on another '
+              'machine. Available machines: https://nmrbox.org/hardware#details')
+        sys.exit(3)
+
+    if not force and gpu_info.compute_capability is not None and gpu_info.compute_capability < 6.0:
+        print(f'AlphaFold 3 requires a GPU with compute capability 6.0 or newer, and this machine\'s GPU '
+              f'({gpu_info.name}) has compute capability {gpu_info.compute_capability}. Please try again on another '
+              'machine. Available machines: https://nmrbox.org/hardware#details')
+        sys.exit(4)
+
+    # Check that the GPU actually works, so that users get a clear message rather than a traceback from JAX
+    if not force:
+        gpu_problems = check_gpu_works()
+        if gpu_problems:
+            hostname = socket.gethostname()
+            logger.info('user=%s GPU not working on %s: %s', getpass.getuser(), hostname, '; '.join(gpu_problems))
+            print(f'The GPU assigned to this job on {hostname} is not working, so AlphaFold 3 cannot run on it. '
+                  f'This is a problem with the machine, not with your input. Please try again on another machine, and '
+                  f'report this message to NMRbox support so that the GPU can be fixed.')
+            for problem in gpu_problems:
+                print(f'  {problem}')
+            sys.exit(5)
+
+
 def read_fasta(file_path):
     with open(file_path, 'r') as fp:
         name, seq = None, []
@@ -390,38 +424,13 @@ def run(arguments):
         raise IOError(f"Your specified output directory '{arguments.output}' is not "
                       f"writeable. Please choose a different output directory.") from None
 
-    gpu_info = get_gpu_information()
-    logger.debug('GPU check: %s force=%s', gpu_info, arguments.force)
-    if not arguments.force and gpu_info.name == 'CPU':
-        print('AlphaFold 3 requires a GPU and none was detected - please re-run on a machine with a GPU.')
-        sys.exit(2)
-
-    # Check that there is enough free GPU RAM to run
-    if not arguments.force and gpu_info.memory_free < 10000:
-        print('AlphaFold 3 requires a large amount of GPU ram available, and this machine has less than 10GB free. '
-              'Most likely this means that another user is already using this GPU. Please try again on another '
-              'machine. Available machines: https://nmrbox.org/hardware#details')
-        sys.exit(3)
-
-    if not arguments.force and gpu_info.compute_capability is not None and gpu_info.compute_capability < 6.0:
-        print(f'AlphaFold 3 requires a GPU with compute capability 6.0 or newer, and this machine\'s GPU '
-              f'({gpu_info.name}) has compute capability {gpu_info.compute_capability}. Please try again on another '
-              'machine. Available machines: https://nmrbox.org/hardware#details')
-        sys.exit(4)
-
-    # Check that the GPU actually works, so that users get a clear message rather than a traceback from JAX.
-    #  The data pipeline doesn't use the GPU, so this only matters when running inference.
-    if arguments.run_inference and not arguments.force:
-        gpu_problems = check_gpu_works()
-        if gpu_problems:
-            hostname = socket.gethostname()
-            logger.info('user=%s GPU not working on %s: %s', getpass.getuser(), hostname, '; '.join(gpu_problems))
-            print(f'The GPU assigned to this job on {hostname} is not working, so AlphaFold 3 cannot run on it. '
-                  f'This is a problem with the machine, not with your input. Please try again on another machine, and '
-                  f'report this message to NMRbox support so that the GPU can be fixed.')
-            for problem in gpu_problems:
-                print(f'  {problem}')
-            sys.exit(5)
+    # Only inference uses the GPU, so the data pipeline can run on a machine without one
+    if arguments.run_inference:
+        gpu_info = get_gpu_information()
+        check_gpu_requirements(gpu_info, arguments.force)
+    else:
+        logger.debug('Not running inference; skipping the GPU checks')
+        gpu_info = GPUInfo()
 
     # Use unified memory (allowing spill-over into system RAM) on GPUs with less than 80GB of memory
     if arguments.unified_memory is None:
@@ -436,10 +445,11 @@ def run(arguments):
 
     # Print run configuration
     if arguments.verbose:
-        print(f"Detected GPU: {gpu_info.name} ({gpu_info.memory_free}MB free GPU RAM out of"
-              f" {gpu_info.memory_total}MB total, compute capability {gpu_info.compute_capability})")
-        print(f"Unified memory: {arguments.unified_memory}")
-        print(f"Flash attention implementation: {arguments.flash_attention_implementation}")
+        if arguments.run_inference:
+            print(f"Detected GPU: {gpu_info.name} ({gpu_info.memory_free}MB free GPU RAM out of"
+                  f" {gpu_info.memory_total}MB total, compute capability {gpu_info.compute_capability})")
+            print(f"Unified memory: {arguments.unified_memory}")
+            print(f"Flash attention implementation: {arguments.flash_attention_implementation}")
         print(f"Config file: {arguments.config}")
         print(f"Container: {arguments.singularity_container}")
         print(f"Database: {arguments.database}")
@@ -479,7 +489,7 @@ def run(arguments):
               f'customize the run (e.g. to add ligands, DNA, RNA, or modifications).')
         input_arguments = ['--json_path', json_path]
 
-    if total_tokens and total_tokens > max_supported_tokens(gpu_info):
+    if arguments.run_inference and total_tokens and total_tokens > max_supported_tokens(gpu_info):
         print(f'AlphaFold 3 uses memory in accordance with the number of tokens (approximately one per residue, '
               f'plus one per ligand atom) in all chains. Your input has approximately {total_tokens} tokens, which '
               f'is more than the {max_supported_tokens(gpu_info)} tokens that are known to work on this GPU '
@@ -598,8 +608,9 @@ if __name__ == "__main__":
                                       'previous AlphaFold 3 run.')
     alphafold_group.add_argument("--no_inference", dest='run_inference', action="store_false",
                                  help='Only run the data pipeline (MSA and template search), not the structure '
-                                      'prediction. The resulting *_data.json file can be used as input to a later run '
-                                      'with --no_data_pipeline, which can be run on a different machine.')
+                                      'prediction. This doesn\'t need a GPU. The resulting *_data.json file can be '
+                                      'used as input to a later run with --no_data_pipeline, which can be run on a '
+                                      'different machine.')
     alphafold_group.add_argument("--flash_attention_implementation", action="store", default=None,
                                  choices=['triton', 'cudnn', 'xla'],
                                  help='Flash attention implementation to use. Defaults to triton on Ampere or newer '
