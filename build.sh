@@ -72,12 +72,17 @@ export APPTAINER_TMPDIR="$BUILD_DIR/singularity/tmp"
 # Convert the image to a Singularity image via an archive (works with both docker and podman, and doesn't need a
 #  local registry). Build to a temporary file so that a failed build doesn't clobber an existing container.
 ARCHIVE="$BUILD_DIR/singularity/tmp/alphafold3.tar"
-trap 'rm -f "$ARCHIVE" "$SIF.tmp"' EXIT
+trap 'rm -f "$ARCHIVE"' EXIT
 "$CONTAINER_TOOL" save -o "$ARCHIVE" "$IMAGE_TAG"
 "$SINGULARITY" build --force "$SIF.tmp" "docker-archive://$ARCHIVE"
 
-# Sanity check that AlphaFold 3 is importable in the new container
-"$SINGULARITY" exec "$SIF.tmp" python -c 'import alphafold3'
+# Sanity check that AlphaFold 3 is importable in the new container. Leave out the directories that Singularity is set up
+#  to mount, as those may only exist on the machines that run AlphaFold 3.
+if ! env -u SINGULARITY_BIND -u SINGULARITY_BINDPATH -u APPTAINER_BIND -u APPTAINER_BINDPATH \
+    "$SINGULARITY" exec --no-mount bind-paths "$SIF.tmp" python -c 'import alphafold3'; then
+  echo "The new container did not pass the check above, so it was left as $SIF.tmp" >&2
+  exit 1
+fi
 
 mv "$SIF.tmp" "$SIF"
 echo "Built $SIF from AlphaFold 3 $AF3_VERSION ($AF3_COMMIT)"
