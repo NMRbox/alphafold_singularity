@@ -2,3 +2,4 @@
 alphafold3.ini
 alphafold3_src/
 singularity/
+__pycache__/

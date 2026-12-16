@@ -4,17 +4,25 @@
 # (https://github.com/google-deepmind/alphafold3/blob/main/docs/installation.md): build the Docker image from
 # docker/Dockerfile, then convert it to a Singularity image.
 #
-# Usage: ./build.sh [git ref]
-#   git ref: the AlphaFold 3 tag, branch, or commit to build. Defaults to the latest release tag.
+# Usage: ./build.sh
+#
+# The container is for the architecture of the machine this runs on: alphafold3.sif on x86-64, and
+# alphafold3_aarch64.sif on ARM (the GH200), so that both can be in the same directory.
 #
 # Requires docker or podman (set CONTAINER_TOOL to choose) and singularity (or apptainer).
 
 set -euo pipefail
 
+# The only version that alphafold3.py supports. Check its options and settings against a new version before changing this.
+AF3_VERSION=v3.0.5
 AF3_REPO=https://github.com/google-deepmind/alphafold3.git
 BUILD_DIR=$(cd "$(dirname "$0")" && pwd)
 AF3_SRC="$BUILD_DIR/alphafold3_src"
-SIF="$BUILD_DIR/alphafold3.sif"
+case "$(uname -m)" in
+  x86_64) SIF="$BUILD_DIR/alphafold3.sif" ;;
+  aarch64 | arm64) SIF="$BUILD_DIR/alphafold3_aarch64.sif" ;;
+  *) echo "AlphaFold 3 does not support the architecture $(uname -m)." >&2; exit 1 ;;
+esac
 
 # Pick the container build tool
 if [[ -z "${CONTAINER_TOOL:-}" ]]; then
@@ -45,16 +53,10 @@ else
   git clone "$AF3_REPO" "$AF3_SRC"
 fi
 
-AF3_REF=${1:-$(git -C "$AF3_SRC" tag --list 'v*' --sort=-v:refname | head -n 1)}
-# Prefer the remote branch, so that building a branch name picks up the latest fetched commits
-if git -C "$AF3_SRC" rev-parse --verify --quiet "origin/$AF3_REF^{commit}" >/dev/null; then
-  git -C "$AF3_SRC" checkout --quiet --detach "origin/$AF3_REF"
-else
-  git -C "$AF3_SRC" checkout --quiet --detach "$AF3_REF"
-fi
+git -C "$AF3_SRC" checkout --quiet --detach "$AF3_VERSION"
 AF3_COMMIT=$(git -C "$AF3_SRC" rev-parse --short HEAD)
-IMAGE_TAG="alphafold3:${AF3_REF//\//-}"
-echo "Building AlphaFold 3 $AF3_REF ($AF3_COMMIT) as $IMAGE_TAG using $CONTAINER_TOOL"
+IMAGE_TAG="alphafold3:$AF3_VERSION"
+echo "Building AlphaFold 3 $AF3_VERSION ($AF3_COMMIT) as $IMAGE_TAG using $CONTAINER_TOOL"
 
 # Keep the large Singularity cache and temporary files out of /tmp
 mkdir -p "$BUILD_DIR/singularity/cache" "$BUILD_DIR/singularity/tmp"
@@ -78,4 +80,4 @@ trap 'rm -f "$ARCHIVE" "$SIF.tmp"' EXIT
 "$SINGULARITY" exec "$SIF.tmp" python -c 'import alphafold3'
 
 mv "$SIF.tmp" "$SIF"
-echo "Built $SIF from AlphaFold 3 $AF3_REF ($AF3_COMMIT)"
+echo "Built $SIF from AlphaFold 3 $AF3_VERSION ($AF3_COMMIT)"

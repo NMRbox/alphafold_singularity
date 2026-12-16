@@ -1,22 +1,28 @@
 #!/usr/bin/env python3.12
 
 import argparse
+import collections
 import configparser
 import csv
 import dataclasses
+import datetime
 import getpass
 import json
 import logging
 import logging.handlers
 import os
+import platform
 import re
+import shutil
+import signal
 import socket
 import string
 import subprocess
 import sys
+import time
 from io import StringIO
 from os.path import abspath
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger('alphafold3')
 
@@ -26,6 +32,8 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_CONFIG_FILE = os.path.join(SCRIPT_DIR, 'alphafold3.ini')
 DEFAULT_PATHS = {
     'singularity_container': os.path.join(SCRIPT_DIR, 'alphafold3.sif'),
+    # Optional: only used on ARM machines (the GH200), which can't run the x86-64 container
+    'singularity_container_arm': os.path.join(SCRIPT_DIR, 'alphafold3_aarch64.sif'),
     'database': SCRIPT_DIR,
     'models': os.path.join(SCRIPT_DIR, 'models'),
 }
@@ -34,6 +42,38 @@ DEFAULT_PATHS = {
 DEFAULT_XLA_FLAGS = '--xla_gpu_enable_triton_gemm=false'
 # Required by AlphaFold 3 on compute capability 7.x GPUs (e.g. V100)
 CC7_XLA_FLAGS = '--xla_disable_hlo_passes=custom-kernel-fusion-rewriter'
+# The largest input that fits in the memory of an 80GB GPU. Anything larger needs unified memory even there.
+MAX_TOKENS_80GB = 5120
+
+# Everything about the runs submitted to HTCondor, other than the results, is kept in the user's home directory. That is
+#  a shared filesystem, so it's also visible to the access point and to the machines that run the jobs.
+STATE_DIR = os.path.join(os.path.expanduser('~'), '.alphafold3')
+JOBS_DIR = os.path.join(STATE_DIR, 'jobs')
+JAX_CACHE_DIR = os.path.join(STATE_DIR, 'jax_cache')
+# Directories that only exist on one machine, so jobs on other machines can't write results to them
+LOCAL_DIRS = ('/scratch', '/tmp', '/var/tmp', '/dev/shm', '/run')
+# Where the results directory appears inside the container
+CONTAINER_OUTPUT = '/af3_output'
+
+ALIGNMENT, INFERENCE = 'alignment', 'inference'
+STAGE_TITLES = {ALIGNMENT: 'Sequence alignment', INFERENCE: 'Structure prediction'}
+
+# How many times a job is started again after a problem with the machine, or after using too much memory
+MAX_RETRIES = 3
+# Exit codes that mean the machine is at fault rather than the input, so the job is tried again on another machine.
+#  2-5 are raised by check_gpu_requirements().
+EXIT_MACHINE_PROBLEM = 6
+RETRY_EXIT_CODES = (2, EXIT_MACHINE_PROBLEM)
+# How long finished runs stay in the status listing
+SHOW_FINISHED_DAYS = 7
+
+
+class RunError(Exception):
+    """A problem to explain to the user, without a traceback. The exit code says whether another machine may help."""
+
+    def __init__(self, message: str, exit_code: int = 1):
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 class QuietSysLogHandler(logging.handlers.SysLogHandler):
@@ -83,21 +123,13 @@ def get_condor_job_id(job_ad_path: str) -> str:
     return ids['ClusterId'] + '.' + ids.get('ProcId', '0')
 
 
-def verify_condor(skip_check: bool = False) -> None:
-    """Exit unless running under HTCondor; log the user and job id to syslog."""
-    if skip_check:
-        # Leave a record in syslog of every bypass, since only NMRbox admins are permitted to use it
-        logger.warning('user=%s bypassed the HTCondor check with --admin-skip-condor-check', getpass.getuser())
-        return
-    job_ad = os.environ.get('_CONDOR_JOB_AD')
-    logger.debug('Checking HTCondor environment: _CONDOR_JOB_AD=%r', job_ad)
-    if not job_ad:
-        logger.debug('_CONDOR_JOB_AD is not set; not running under HTCondor')
-        print('AlphaFold 3 must be run from HTCondor')
-        sys.exit(1)
-    logger.debug('_CONDOR_JOB_AD is set; running under HTCondor')
-    job_id = get_condor_job_id(job_ad)
-    logger.info('user=%s condor_job_id=%s', getpass.getuser(), job_id)
+def running_in_condor() -> bool:
+    return bool(os.environ.get('_CONDOR_JOB_AD'))
+
+
+def log_condor_job() -> None:
+    """Log the user and job id to syslog."""
+    logger.info('user=%s condor_job_id=%s', getpass.getuser(), get_condor_job_id(os.environ['_CONDOR_JOB_AD']))
 
 
 @dataclasses.dataclass
@@ -222,27 +254,24 @@ def check_gpu_works() -> List[str]:
 
 
 def check_gpu_requirements(gpu_info: GPUInfo, force: bool) -> None:
-    """Exit with an explanation if the GPU isn't suitable for running inference.
+    """Raise an explanation if the GPU isn't suitable for running inference.
 
     Inference never runs on the CPU, so a GPU is always required. Setting force skips all the other checks.
     """
     logger.debug('GPU check: %s force=%s', gpu_info, force)
     if gpu_info.name == 'CPU':
-        print('AlphaFold 3 requires a GPU and none was detected - please re-run on a machine with a GPU.')
-        sys.exit(2)
+        raise RunError('AlphaFold 3 requires a GPU and none was detected - please re-run on a machine with a GPU.', 2)
 
     # Check that there is enough free GPU RAM to run
     if not force and gpu_info.memory_free < 10000:
-        print('AlphaFold 3 requires a large amount of GPU ram available, and this machine has less than 10GB free. '
-              'Most likely this means that another user is already using this GPU. Please try again on another '
-              'machine. Available machines: https://nmrbox.org/hardware#details')
-        sys.exit(3)
+        raise RunError('AlphaFold 3 requires a large amount of GPU ram available, and this machine has less than 10GB '
+                       'free. Most likely this means that another user is already using this GPU. Please try again on '
+                       'another machine. Available machines: https://nmrbox.org/hardware#details', 3)
 
     if not force and gpu_info.compute_capability is not None and gpu_info.compute_capability < 6.0:
-        print(f'AlphaFold 3 requires a GPU with compute capability 6.0 or newer, and this machine\'s GPU '
-              f'({gpu_info.name}) has compute capability {gpu_info.compute_capability}. Please try again on another '
-              'machine. Available machines: https://nmrbox.org/hardware#details')
-        sys.exit(4)
+        raise RunError(f'AlphaFold 3 requires a GPU with compute capability 6.0 or newer, and this machine\'s GPU '
+                       f'({gpu_info.name}) has compute capability {gpu_info.compute_capability}. Please try again on '
+                       'another machine. Available machines: https://nmrbox.org/hardware#details', 4)
 
     # Check that the GPU actually works, so that users get a clear message rather than a traceback from JAX
     if not force:
@@ -250,12 +279,10 @@ def check_gpu_requirements(gpu_info: GPUInfo, force: bool) -> None:
         if gpu_problems:
             hostname = socket.gethostname()
             logger.info('user=%s GPU not working on %s: %s', getpass.getuser(), hostname, '; '.join(gpu_problems))
-            print(f'The GPU assigned to this job on {hostname} is not working, so AlphaFold 3 cannot run on it. '
-                  f'This is a problem with the machine, not with your input. Please try again on another machine, and '
-                  f'report this message to NMRbox support so that the GPU can be fixed.')
-            for problem in gpu_problems:
-                print(f'  {problem}')
-            sys.exit(5)
+            raise RunError('\n  '.join([
+                f'The GPU assigned to this job on {hostname} is not working, so AlphaFold 3 cannot run on it. This is '
+                f'a problem with the machine, not with your input. Please try again on another machine, and report '
+                f'this message to NMRbox support so that the GPU can be fixed.'] + gpu_problems), 5)
 
 
 def read_fasta(file_path):
@@ -326,27 +353,59 @@ def fasta_to_alphafold3_json(fasta_file: str, num_seeds: int) -> Tuple[dict, int
     return af3_input, len(sequences)
 
 
-def estimate_tokens(af3_input: Union[dict, list]) -> int:
-    """ Estimates the number of tokens for an AlphaFold 3 input. Polymers are one token per residue; ligands are not
-    counted (they are one token per heavy atom, which we can't determine without the CCD). """
+def smiles_heavy_atoms(smiles: str) -> int:
+    """ Counts the non-hydrogen atoms in a SMILES string. """
+    atoms = re.findall(r'\[[^\]]+\]|Cl|Br|[BCNOSPFI]|[bcnops]', smiles)
+    return sum(1 for atom in atoms if not re.match(r'\[\d*H\d*[+-]?\d*(:\d+)?\]$', atom))
 
-    def count_ids(chain_id):
-        return len(chain_id) if isinstance(chain_id, list) else 1
+
+def ccd_tokens(ccd_code: str) -> int:
+    """ Estimates the number of tokens (heavy atoms) of a chemical component. Looking it up needs the component
+    dictionary, which is only available in the container, so this is a deliberately high guess, except for ions. """
+    ions = {'NA', 'MG', 'K', 'CA', 'ZN', 'CL', 'MN', 'MN3', 'FE', 'FE2', 'CU', 'CU1', 'CO', 'NI', 'CD', 'HG', 'BR',
+            'IOD', 'F', 'LI', 'SR', 'BA', 'CS', 'RB'}
+    return 1 if ccd_code.upper().replace('CCD_', '') in ions else 45
+
+
+def polymer_chains(af3_input: Union[dict, list]) -> List[Tuple[str, dict, int]]:
+    """ Returns (type, entity, number of copies) for each protein, RNA and DNA entity, in either input dialect. """
+    server_keys = {'proteinChain': 'protein', 'rnaSequence': 'rna', 'dnaSequence': 'dna'}
+    found = []
+    for job in af3_input if isinstance(af3_input, list) else [af3_input]:
+        for entity in job.get('sequences', []):
+            for key, value in entity.items():
+                if key in server_keys:
+                    found.append((server_keys[key], value, value.get('count', 1)))
+                elif key in server_keys.values():
+                    found.append((key, value, count_ids(value)))
+    return found
+
+
+def count_ids(entity: dict) -> int:
+    chain_id = entity.get('id', 'A')
+    return len(chain_id) if isinstance(chain_id, list) else 1
+
+
+def estimate_tokens(af3_input: Union[dict, list]) -> int:
+    """ Estimates the number of tokens for an AlphaFold 3 input: one per residue, and one per heavy atom of ligands and
+    modified residues. """
 
     tokens = 0
-    # AlphaFold Server dialect: a list of jobs
-    if isinstance(af3_input, list):
-        for job in af3_input:
-            for entity in job.get('sequences', []):
-                for key in ('proteinChain', 'rnaSequence', 'dnaSequence'):
-                    if key in entity:
-                        tokens += len(entity[key].get('sequence', '')) * entity[key].get('count', 1)
-        return tokens
-
-    for entity in af3_input.get('sequences', []):
-        for key in ('protein', 'rna', 'dna'):
-            if key in entity:
-                tokens += len(entity[key].get('sequence', '')) * count_ids(entity[key].get('id', 'A'))
+    for _, chain, copies in polymer_chains(af3_input):
+        tokens += copies * (len(chain.get('sequence', '')) + 20 * len(chain.get('modifications') or []))
+    for job in af3_input if isinstance(af3_input, list) else [af3_input]:
+        for entity in job.get('sequences', []):
+            if 'ion' in entity:
+                tokens += entity['ion'].get('count', 1)
+            ligand = entity.get('ligand')
+            if not ligand:
+                continue
+            if 'smiles' in ligand:
+                tokens += count_ids(ligand) * smiles_heavy_atoms(ligand['smiles'])
+            elif 'ccdCodes' in ligand:
+                tokens += count_ids(ligand) * sum(ccd_tokens(code) for code in ligand['ccdCodes'])
+            elif 'ligand' in ligand:
+                tokens += ligand.get('count', 1) * ccd_tokens(ligand['ligand'])
     return tokens
 
 
@@ -376,7 +435,7 @@ def max_supported_tokens(gpu_info: GPUInfo) -> int:
     """ Approximate maximum input sizes from the AlphaFold 3 performance documentation:
     https://github.com/google-deepmind/alphafold3/blob/main/docs/performance.md """
     if gpu_info.memory_total >= 70000:
-        return 5120
+        return MAX_TOKENS_80GB
     if gpu_info.memory_total >= 35000:
         return 4352
     if gpu_info.compute_capability is not None and gpu_info.compute_capability < 8.0:
@@ -398,34 +457,50 @@ def resolve_paths(arguments):
         config.read(DEFAULT_CONFIG_FILE)
     config_section = config['alphafold3'] if config.has_section('alphafold3') else {}
 
+    # A container given on the command line is the only one to use
+    arguments.singularity_container_arm = '' if arguments.singularity_container else None
     for key, default in DEFAULT_PATHS.items():
         if getattr(arguments, key) is None:
             setattr(arguments, key, config_section.get(key, default))
-        setattr(arguments, key, abspath(os.path.expanduser(getattr(arguments, key))))
+        if getattr(arguments, key):
+            setattr(arguments, key, abspath(os.path.expanduser(getattr(arguments, key))))
+    if arguments.cuda_dir:
+        arguments.cuda_dir = abspath(os.path.expanduser(arguments.cuda_dir))
 
-    if not os.path.isfile(arguments.singularity_container):
-        raise IOError(f"The AlphaFold 3 container '{arguments.singularity_container}' does not exist.")
+
+def container_for_this_machine(arguments) -> str:
+    if platform.machine() in ('aarch64', 'arm64') and arguments.singularity_container_arm:
+        return arguments.singularity_container_arm
+    return arguments.singularity_container
+
+
+def check_paths(arguments) -> None:
+    container = container_for_this_machine(arguments)
+    if not os.path.isfile(container):
+        raise IOError(f"The AlphaFold 3 container '{container}' does not exist.")
     if not os.path.isdir(arguments.database):
         raise IOError(f"The AlphaFold 3 database directory '{arguments.database}' does not exist.")
     if not os.path.isdir(arguments.models):
         raise IOError(f"The AlphaFold 3 model parameter directory '{arguments.models}' does not exist.")
+    if arguments.cuda_dir and not os.path.isdir(arguments.cuda_dir):
+        raise IOError('The specified CUDA library directory does not exist.')
 
 
-def run(arguments):
-    resolve_paths(arguments)
-    logger.info('Selections: database=%s models=%s singularity_container=%s output=%s', arguments.database,
-                arguments.models, arguments.singularity_container, arguments.output)
-
-    # Ensure output directory exists and is writeable
+def make_output_dir(output: str) -> None:
+    """ Ensure the output directory exists and is writeable. """
     try:
-        os.makedirs(arguments.output, exist_ok=True)
-        test_path = os.path.join(arguments.output, '.KD5cpxqYzBNqaBZ66guDuh33ns7JYz2jrKq')
+        os.makedirs(output, exist_ok=True)
+        test_path = os.path.join(output, '.KD5cpxqYzBNqaBZ66guDuh33ns7JYz2jrKq')
         with open(test_path, 'w'):
             pass
         os.unlink(test_path)
-    except (IOError, PermissionError):
-        raise IOError(f"Your specified output directory '{arguments.output}' is not "
-                      f"writeable. Please choose a different output directory.") from None
+    except OSError:
+        raise IOError(f"Your specified output directory '{output}' is not writeable. Please choose a different "
+                      f"output directory.") from None
+
+
+def choose_gpu_settings(arguments, total_tokens: Optional[int]) -> GPUInfo:
+    """ Check the GPU, and fill in the settings that depend on it and weren't specified. """
 
     # Only inference uses the GPU, so the data pipeline can run on a machine without one
     if arguments.run_inference:
@@ -435,9 +510,10 @@ def run(arguments):
         logger.debug('Not running inference; skipping the GPU checks')
         gpu_info = GPUInfo()
 
-    # Use unified memory (allowing spill-over into system RAM) on GPUs with less than 80GB of memory
+    # Use unified memory (allowing spill-over into system RAM) on GPUs with less than 80GB of memory, and for inputs
+    #  that don't fit in 80GB either
     if arguments.unified_memory is None:
-        arguments.unified_memory = not gpu_info.memory_total >= 70000
+        arguments.unified_memory = not gpu_info.memory_total >= 70000 or (total_tokens or 0) > MAX_TOKENS_80GB
 
     # The Triton and cuDNN flash attention implementations require an Ampere (8.0) or newer GPU
     if arguments.flash_attention_implementation is None:
@@ -454,55 +530,31 @@ def run(arguments):
             print(f"Unified memory: {arguments.unified_memory}")
             print(f"Flash attention implementation: {arguments.flash_attention_implementation}")
         print(f"Config file: {arguments.config}")
-        print(f"Container: {arguments.singularity_container}")
+        print(f"Container: {container_for_this_machine(arguments)}")
         print(f"Database: {arguments.database}")
         print(f"Model parameters: {arguments.models}")
+    return gpu_info
 
-    # Build the basics of the command
-    command = ['singularity', 'exec', '--nv',
-               '-B', f'{arguments.database}:{arguments.database}:ro',
-               '-B', f'{arguments.models}:{arguments.models}:ro',
-               '-B', arguments.output]
 
-    # Determine the input - a FASTA file (converted to AlphaFold 3 JSON), an AlphaFold 3 JSON file, or a directory
-    #  of AlphaFold 3 JSON files
-    if os.path.isdir(arguments.input):
-        print('Input is a directory - all AlphaFold 3 JSON files within will be processed.')
-        input_arguments = ['--input_dir', arguments.input]
-        command.extend(['-B', f'{arguments.input}:{arguments.input}:ro'])
-        total_tokens = None
-    elif arguments.input.lower().endswith('.json'):
-        af3_input = load_alphafold3_json(arguments.input)
-        total_tokens = estimate_tokens(af3_input)
-        input_arguments = ['--json_path', arguments.input]
-        # Bind the containing directory, so that any MSA or template files referenced by relative path are available
-        input_dir = os.path.dirname(arguments.input)
-        command.extend(['-B', f'{input_dir}:{input_dir}:ro'])
-    else:
-        af3_input, num_chains = fasta_to_alphafold3_json(arguments.input, arguments.num_seeds)
-        total_tokens = estimate_tokens(af3_input)
-        if num_chains == 1:
-            print('Found FASTA file with one sequence, treating as a monomer.')
-        else:
-            print(f'Found FASTA file with {num_chains} sequences, treating as a multimer.')
-        json_path = os.path.join(arguments.output, f"{af3_input['name']}_alphafold3_input.json")
-        with open(json_path, 'w') as fp:
-            json.dump(af3_input, fp, indent=2)
-        print(f'Wrote AlphaFold 3 input file: {json_path}. You can edit this file and provide it as input to '
-              f'customize the run (e.g. to add ligands, DNA, RNA, or modifications).')
-        input_arguments = ['--json_path', json_path]
+def find_singularity() -> str:
+    for candidate in ('singularity', '/usr/software/singularity/bin/singularity', 'apptainer'):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise RunError('Neither singularity nor apptainer was found on this machine.', EXIT_MACHINE_PROBLEM)
 
-    if arguments.run_inference and total_tokens and total_tokens > max_supported_tokens(gpu_info):
-        print(f'AlphaFold 3 uses memory in accordance with the number of tokens (approximately one per residue, '
-              f'plus one per ligand atom) in all chains. Your input has approximately {total_tokens} tokens, which '
-              f'is more than the {max_supported_tokens(gpu_info)} tokens that are known to work on this GPU '
-              f'({gpu_info.name}), so you may run out of memory. Please try rerunning on a machine with an 80GB '
-              f'A100 or H100 GPU. For machine details, please see: https://nmrbox.org/hardware#details')
+
+def build_command(arguments, gpu_info: GPUInfo, binds: List[str], alphafold_arguments: List[str]) -> List[str]:
+    """ Build the command that runs AlphaFold 3 in the container. """
+
+    command = [find_singularity(), 'exec']
+    if arguments.run_inference:
+        command.append('--nv')
+    for bind in [f'{arguments.database}:{arguments.database}:ro', f'{arguments.models}:{arguments.models}:ro'] + binds:
+        command.extend(['-B', bind])
 
     # Map the system cuda into the container
     if arguments.cuda_dir:
-        if not os.path.isdir(arguments.cuda_dir):
-            raise IOError('The specified CUDA library directory does not exist.')
         command.extend(['-B', f'{arguments.cuda_dir}:/usr/local/cuda'])
 
     # Environment variables must be set with --env, as those set in the container (from the AlphaFold 3 Dockerfile)
@@ -516,58 +568,904 @@ def run(arguments):
                         '--env', 'TF_FORCE_UNIFIED_MEMORY=true',
                         '--env', 'XLA_CLIENT_MEM_FRACTION=3.2'])
 
-    # Finish the singularity arguments. Beyond this line are the pass-through AlphaFold 3 arguments.
-    command.extend([arguments.singularity_container, 'python', '/app/alphafold/run_alphafold.py'])
+    # HTCondor gives each job a directory for temporary files, on a local disk, and removes it afterwards. The
+    #  alignment tools write several large temporary files.
+    scratch = os.environ.get('_CONDOR_SCRATCH_DIR')
+    if scratch and os.path.isdir(scratch):
+        command.extend(['-B', scratch, '--env', f'TMPDIR={scratch}'])
 
-    # Limit the MSA tools to the CPUs this process is allowed to use (AlphaFold 3 would otherwise use up to 8,
-    #  regardless of any CPU restrictions)
+    # Finish the singularity arguments. Beyond this line are the pass-through AlphaFold 3 arguments.
+    command.extend([container_for_this_machine(arguments), 'python', '/app/alphafold/run_alphafold.py'])
+
+    # Limit the MSA tools to the CPUs this process is allowed to use. AlphaFold 3 searches four databases at the same
+    #  time, each with this many threads, and gains very little from more than 8 threads for each.
     try:
         num_cpus = len(os.sched_getaffinity(0))
     except AttributeError:
         num_cpus = os.cpu_count() or 1
-    num_cpus = str(min(num_cpus, 8))
+    threads = str(max(1, min(num_cpus // 4, 8)))
 
-    command.extend(input_arguments)
+    command.extend(alphafold_arguments)
     command.extend([
-        '--output_dir', arguments.output,
         '--db_dir', arguments.database,
         '--model_dir', arguments.models,
         '--flash_attention_implementation', arguments.flash_attention_implementation,
-        '--jackhmmer_n_cpu', num_cpus,
-        '--nhmmer_n_cpu', num_cpus,
+        '--jackhmmer_n_cpu', threads,
+        '--nhmmer_n_cpu', threads,
         '--run_data_pipeline' if arguments.run_data_pipeline else '--norun_data_pipeline',
         '--run_inference' if arguments.run_inference else '--norun_inference',
     ])
 
-    # Optional pass-through arguments, only provided if specified, as they are not supported by all AlphaFold 3
-    #  versions
+    # Optional pass-through arguments. AlphaFold 3 has its own defaults for these.
     for option in ('max_template_date', 'num_recycles', 'num_diffusion_samples', 'buckets'):
         value = getattr(arguments, option)
         if value is not None:
             command.extend([f'--{option}', str(value)])
     if arguments.save_embeddings:
         command.append('--save_embeddings')
+    return command
 
+
+def run_here(arguments):
+    """ Run AlphaFold 3 on this machine. Used when the user calls this script from their own HTCondor job. """
+
+    check_paths(arguments)
+    logger.info('Selections: database=%s models=%s singularity_container=%s output=%s', arguments.database,
+                arguments.models, container_for_this_machine(arguments), arguments.output)
+    make_output_dir(arguments.output)
+    binds = [arguments.output]
+
+    # Determine the input - a FASTA file (converted to AlphaFold 3 JSON), an AlphaFold 3 JSON file, or a directory
+    #  of AlphaFold 3 JSON files
+    if os.path.isdir(arguments.input):
+        print('Input is a directory - all AlphaFold 3 JSON files within will be processed.')
+        input_arguments = ['--input_dir', arguments.input]
+        binds.append(f'{arguments.input}:{arguments.input}:ro')
+        total_tokens = None
+    elif arguments.input.lower().endswith('.json'):
+        total_tokens = estimate_tokens(load_alphafold3_json(arguments.input))
+        input_arguments = ['--json_path', arguments.input]
+        # Bind the containing directory, so that any MSA or template files referenced by relative path are available
+        input_dir = os.path.dirname(arguments.input)
+        binds.append(f'{input_dir}:{input_dir}:ro')
+    else:
+        af3_input = load_fasta(arguments)
+        total_tokens = estimate_tokens(af3_input)
+        input_arguments = ['--json_path', write_converted_input(af3_input, arguments.output)]
+
+    gpu_info = choose_gpu_settings(arguments, total_tokens)
+    if arguments.run_inference and total_tokens and total_tokens > max_supported_tokens(gpu_info):
+        print(f'AlphaFold 3 uses memory in accordance with the number of tokens (approximately one per residue, '
+              f'plus one per ligand atom) in all chains. Your input has approximately {total_tokens} tokens, which '
+              f'is more than the {max_supported_tokens(gpu_info)} tokens that are known to work on this GPU '
+              f'({gpu_info.name}), so you may run out of memory. Please try rerunning on a machine with an 80GB '
+              f'A100 or H100 GPU. For machine details, please see: https://nmrbox.org/hardware#details')
+
+    command = build_command(arguments, gpu_info, binds, input_arguments + ['--output_dir', arguments.output])
     print(f'Running AlphaFold 3, this will take a long time. All output following this line is from AlphaFold 3:')
     if arguments.verbose:
         print(f'Executing command: {" ".join(command)}')
 
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execvp('singularity', command)
+    os.execv(command[0], command)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Run AlphaFold 3. The input may be a FASTA file of protein '
+def load_fasta(arguments) -> dict:
+    af3_input, num_chains = fasta_to_alphafold3_json(arguments.input, arguments.num_seeds)
+    if num_chains == 1:
+        print('Found FASTA file with one sequence, treating as a monomer.')
+    else:
+        print(f'Found FASTA file with {num_chains} sequences, treating as a multimer.')
+    return af3_input
+
+
+def write_converted_input(af3_input: dict, directory: str) -> str:
+    json_path = os.path.join(directory, f"{af3_input['name']}_alphafold3_input.json")
+    write_json(json_path, af3_input)
+    print(f'Wrote AlphaFold 3 input file: {json_path}. You can edit this file and provide it as input to '
+          f'customize the run (e.g. to add ligands, DNA, RNA, or modifications).')
+    return json_path
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Runs submitted to HTCondor
+#
+# Each prediction is one HTCondor DAG with up to two jobs: the alignment, which only needs CPUs, and then the structure
+# prediction, which needs a GPU. Both run this script again, with --stage. A final step runs on the access point once
+# the jobs are finished, whatever happened to them, so that the STATUS file always ends up with the outcome.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def write_text(path: str, text: str) -> None:
+    """ Replace a file in one step, so that nobody reads it half written. """
+    temporary = f'{path}.{socket.gethostname()}.{os.getpid()}.tmp'
+    with open(temporary, 'w') as fp:
+        fp.write(text)
+    os.replace(temporary, path)
+
+
+def write_json(path: str, data: Union[dict, list]) -> None:
+    write_text(path, json.dumps(data, indent=2))
+
+
+def format_duration(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return 'less than a minute'
+    if minutes < 60:
+        return f'{minutes} min'
+    if minutes < 48 * 60:
+        return f'{minutes // 60} h {minutes % 60} min'
+    return f'{minutes // (24 * 60)} days'
+
+
+def format_time(timestamp: float) -> str:
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(timestamp))
+
+
+class Run:
+    """ A prediction that was submitted to HTCondor, stored in a directory in JOBS_DIR.
+
+    job.json is written once, when submitting. status.json is updated by whichever step is active, and rendered for the
+    user as the STATUS file in the results directory. """
+
+    FINISHED = ('done', 'failed', 'cancelled')
+
+    def __init__(self, directory: str, job: dict, status: dict):
+        self.directory = directory
+        self.job = job
+        self.status = status
+
+    @classmethod
+    def load(cls, directory: str) -> 'Run':
+        with open(os.path.join(directory, 'job.json')) as fp:
+            job = json.load(fp)
+        run = cls(directory, job, {})
+        run.reload_status()
+        return run
+
+    def reload_status(self) -> None:
+        with open(self.path('status.json')) as fp:
+            self.status = json.load(fp)
+
+    def path(self, *names: str) -> str:
+        return os.path.join(self.directory, *names)
+
+    @property
+    def finished(self) -> bool:
+        return self.status['state'] in self.FINISHED
+
+    def save_job(self) -> None:
+        write_json(self.path('job.json'), self.job)
+
+    def update(self, stage: Optional[str] = None, stage_values: Optional[dict] = None, **values) -> None:
+        """ Change the status, and rewrite the STATUS file to match. """
+        self.status.update(values, updated=time.time())
+        if stage:
+            self.status['stages'][stage].update(stage_values)
+        write_json(self.path('status.json'), self.status)
+        self.write_status_file()
+
+    def write_status_file(self, live: Optional[Dict[str, str]] = None) -> None:
+        try:
+            write_text(os.path.join(self.job['results'], 'STATUS'), self.describe(live))
+        except OSError as e:
+            # Such as when the user removed the results directory. That's not a reason to stop.
+            logger.warning('Unable to write the STATUS file: %s', e)
+
+    def stage_summary(self, stage: str) -> str:
+        info = self.status['stages'][stage]
+        state, host = info['state'], info.get('host')
+        if state == 'running':
+            text = f'running on {host} since {format_time(info["started"])}'
+            return f'{text} - {info["detail"]}' if info.get('detail') else text
+        if state == 'done':
+            return f'done, took {format_duration(info["ended"] - info["started"])} on {host}'
+        if state == 'interrupted':
+            return f'interrupted on {host}, and will start again on the next available machine'
+        if state == 'retrying':
+            return f'could not run on {host}, and will be tried on another machine'
+        if state == 'failed':
+            return f'failed on {host}' if host else 'failed'
+        index = self.job['stages'].index(stage)
+        if index > 0 and self.status['stages'][self.job['stages'][index - 1]]['state'] != 'done':
+            return 'waiting for the previous step'
+        return f'in the queue, waiting for a machine with {self.job["needs"][stage]}'
+
+    def headline(self) -> str:
+        state = self.status['state']
+        if state == 'active':
+            return 'RUNNING' if any(_['state'] == 'running' for _ in self.status['stages'].values()) else 'WAITING'
+        return state.upper()
+
+    def describe(self, live: Optional[Dict[str, str]] = None) -> str:
+        """ The text of the STATUS file. live has what HTCondor reports now for each stage, where that says more. """
+        live = live or {}
+        lines = [f'AlphaFold 3 prediction: {self.job["name"]}',
+                 f'Status:     {self.headline()}',
+                 f'As of:      {format_time(time.time())}',
+                 f'Submitted:  {format_time(self.job["submitted"])}',
+                 '']
+        for number, stage in enumerate(self.job['stages'], 1):
+            summary = self.stage_summary(stage)
+            if not self.finished and stage in live:
+                summary = live[stage]
+            elif self.finished and self.status['stages'][stage]['state'] not in ('done', 'failed'):
+                summary = 'not finished'
+            lines.append(f'  {number}. {STAGE_TITLES[stage] + ":":<23}{summary}')
+        if self.status.get('message'):
+            lines.extend(['', self.status['message']])
+        lines.extend(['',
+                      f'Input:      {self.job["input"]} (about {self.job["tokens"]} tokens)',
+                      f'Results:    {self.job["results"]}',
+                      f'Full logs:  {self.path("logs")}'])
+        if not self.finished:
+            lines.extend([f'To cancel:  condor_rm {self.job.get("cluster", "")}', '',
+                          f'This file is updated as the prediction progresses. To check on it yourself, run '
+                          f'{self.job["script"]} without any arguments.'])
+        return '\n'.join(lines) + '\n'
+
+
+def condor_quote_args(arguments: List[str]) -> str:
+    """ Quote arguments for a submit file, using HTCondor's new syntax. """
+    quoted = []
+    for argument in arguments:
+        argument = argument.replace('"', '""')
+        if not argument or re.search(r"[\s']", argument):
+            argument = "'" + argument.replace("'", "''") + "'"
+        quoted.append(argument)
+    return '"' + ' '.join(quoted) + '"'
+
+
+def job_path() -> str:
+    """ The PATH for jobs: the usual places, followed by the user's own. """
+    directories = ['/usr/local/bin', '/usr/bin', '/bin', '/usr/software/bin', '/usr/software/singularity/bin']
+    for directory in os.environ.get('PATH', '').split(':'):
+        if re.match(r'/[\w./+-]*$', directory) and directory not in directories:
+            directories.append(directory)
+    return ':'.join(directories)
+
+
+def alignment_resources(af3_input: Union[dict, list]) -> dict:
+    """ AlphaFold 3 recommends 64GB of memory, but that's for long chains. """
+    chains = [(kind, len(chain.get('sequence', ''))) for kind, chain, _ in polymer_chains(af3_input)]
+    demanding = any(kind == 'rna' or length > 1000 for kind, length in chains if kind != 'dna')
+    memory_gb = 64 if demanding else 32
+    return {
+        'memory_gb': memory_gb,
+        'needs': f'8 free CPUs and {memory_gb} GB of memory',
+        'lines': [
+            'request_cpus = 8',
+            'request_disk = 20GB',
+            '',
+            '# Leave the machines with GPUs to the jobs that need them, if possible',
+            'rank = ifThenElse((TARGET.TotalGPUs ?: 0) == 0, 1000, 0)',
+        ],
+    }
+
+
+def inference_resources(tokens: int) -> dict:
+    """ The GPU and memory for a prediction. Memory use grows with the square of the number of tokens.
+
+    The GPU memory limits are a little under the nominal sizes, as GPUs report slightly different amounts. The memory
+    of 60GB lets all three GPUs of the L40S machines, which have 188GB, be used at the same time. """
+    if tokens <= 1024:
+        gpu_mb, gpu_text, capability, memory_gb = 30000, '30 GB', 7.0, 32
+    elif tokens <= 2048:
+        gpu_mb, gpu_text, capability, memory_gb = 38000, '40 GB', 8.0, 60
+    else:
+        gpu_mb, gpu_text, capability, memory_gb = 75000, '80 GB', 8.0, 64
+        # What doesn't fit on the GPU spills over into the memory of the machine
+        memory_gb += max(0, round(80 * (tokens / MAX_TOKENS_80GB) ** 2 - 80))
+    return {
+        'memory_gb': memory_gb,
+        'needs': f'a free GPU with at least {gpu_text} of memory',
+        'lines': [
+            'request_cpus = 4',
+            'request_disk = 5GB',
+            'request_gpus = 1',
+            f'gpus_minimum_memory = {gpu_mb}',
+            f'gpus_minimum_capability = {capability}',
+            '',
+            '# Use the smallest GPU that is suitable, so that the largest stay available for the jobs that need them',
+            'rank = 200000 - (TARGET.GPUs_GlobalMemoryMb ?: 200000)',
+        ],
+    }
+
+
+def submit_description(run: Run, stage: str, resources: dict, architectures: List[str]) -> str:
+    """ The HTCondor submit file for one stage. """
+    memory = [resources['memory_gb'] * 1024 * 2 ** i for i in range(MAX_RETRIES + 1)]
+    # The largest machines that run these jobs have about 500GB
+    memory = [max(memory[0], min(_, 400 * 1024)) for _ in memory]
+    memory_expression = str(memory[-1])
+    for holds in reversed(range(MAX_RETRIES)):
+        memory_expression = f'ifThenElse((NumHolds ?: 0) == {holds}, {memory[holds]}, {memory_expression})'
+    architecture = ' || '.join(f'TARGET.Arch == "{_}"' for _ in architectures)
+    first, last = RETRY_EXIT_CODES
+    return '\n'.join([
+        f'# {STAGE_TITLES[stage]} for {run.job["name"]}, written by alphafold3.py',
+        'universe = vanilla',
+        f'executable = {run.path("alphafold3.py")}',
+        f'arguments = {condor_quote_args(["--job-dir", run.directory, "--stage", stage])}',
+        f'environment = {condor_quote_args(["PATH=" + job_path(), "HOME=" + os.path.expanduser("~")])}',
+        f'initialdir = {run.directory}',
+        f'batch_name = alphafold3 {run.job["safe_name"]}',
+        '',
+        '# If the job is stopped for using too much memory, it is started again with twice as much',
+        f'request_memory = {memory_expression}',
+        *resources['lines'],
+        '',
+        '# If something is wrong with a machine, the job is started again on another one',
+        f'requirements = ({architecture}) && (TARGET.Machine =!= MY.MachineAttrMachine1) && '
+        f'(TARGET.Machine =!= MY.MachineAttrMachine2)',
+        'job_machine_attrs = Machine',
+        'job_machine_attrs_history_length = 2',
+        '+Production = True',
+        f'max_retries = {MAX_RETRIES}',
+        f'retry_until = (ExitBySignal =!= true) && (ExitCode < {first} || (ExitCode > {last} && ExitCode < 126))',
+        '',
+        '# Release jobs held for memory use (34) or a problem with the machine, but not those held by the user (1)',
+        f'periodic_release = (HoldReasonCode =!= 1) && (NumHolds <= {MAX_RETRIES}) && '
+        f'(HoldReasonCode == 34 || time() - EnteredCurrentStatus > 300)',
+        f'periodic_remove = (JobStatus == 5) && (HoldReasonCode =!= 1) && (NumHolds > {MAX_RETRIES})',
+        '',
+        f'output = logs/{stage}.out',
+        f'error = logs/{stage}.err',
+        'log = logs/condor.log',
+        '',
+        '# Home directories are shared between all machines',
+        'transfer_executable = False',
+        'should_transfer_files = NO',
+        'queue',
+        ''])
+
+
+def dag_description(run: Run) -> str:
+    stages = run.job['stages']
+    lines = [f'# AlphaFold 3 prediction of {run.job["name"]}, written by alphafold3.py']
+    lines.extend(f'JOB {stage} {stage}.sub' for stage in stages)
+    if len(stages) == 2:
+        lines.append(f'PARENT {stages[0]} CHILD {stages[1]}')
+    lines.extend(['',
+                  '# Record the outcome in the STATUS file. This runs on the access point, even if the jobs failed.',
+                  'FINAL finish finish.sub NOOP',
+                  f'SCRIPT POST finish /usr/bin/python3 {run.path("alphafold3.py")} --job-dir {run.directory} '
+                  f'--stage finish --dag-status $DAG_STATUS',
+                  ''])
+    return '\n'.join(lines)
+
+
+def safe_name(name: str) -> str:
+    """ The name that AlphaFold 3 uses for directories and files (Input.sanitised_name). """
+    allowed = set(string.ascii_letters + string.digits + '_-.')
+    return ''.join(_ for _ in name.replace(' ', '_') if _ in allowed)
+
+
+def new_directory(parent: str, name: str) -> str:
+    """ Create a directory, adding the time to its name (as AlphaFold 3 does) if there already is one with files. """
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    candidates = [name, f'{name}_{stamp}'] + [f'{name}_{stamp}_{i}' for i in range(2, 10000)]
+    for candidate in candidates:
+        path = os.path.join(parent, candidate)
+        if not os.path.exists(path) or (os.path.isdir(path) and not os.listdir(path)):
+            os.makedirs(path, exist_ok=True)
+            return path
+    raise IOError(f'Unable to create a directory for {name} in {parent}.')
+
+
+def load_predictions(arguments) -> List[Tuple[Union[dict, list], str]]:
+    """ Returns the input of each prediction, and the file that it came from. """
+    if os.path.isdir(arguments.input):
+        files = sorted(os.path.join(arguments.input, _) for _ in os.listdir(arguments.input)
+                       if _.endswith('.json') and os.path.isfile(os.path.join(arguments.input, _)))
+        if not files:
+            raise ValueError(f'There are no JSON files in the directory \'{arguments.input}\'.')
+    elif arguments.input.lower().endswith('.json'):
+        files = [arguments.input]
+    else:
+        return [(load_fasta(arguments), arguments.input)]
+
+    predictions = []
+    for file in files:
+        af3_input = load_alphafold3_json(file)
+        # A list is a set of AlphaFold Server jobs, each of which is a prediction of its own
+        jobs = [[_] for _ in af3_input] if isinstance(af3_input, list) else [af3_input]
+        if not jobs:
+            raise ValueError(f'Your input JSON file \'{file}\' does not contain any jobs.')
+        predictions.extend((_, file) for _ in jobs)
+    return predictions
+
+
+def input_name(af3_input: Union[dict, list]) -> str:
+    job = af3_input[0] if isinstance(af3_input, list) else af3_input
+    name = job.get('name') if isinstance(job, dict) else None
+    if not isinstance(name, str) or not safe_name(name).strip('.'):
+        raise ValueError('Each prediction needs a name with at least one letter or digit.')
+    return name
+
+
+def needs_alignment(af3_input: Union[dict, list]) -> bool:
+    """ Whether there is anything to search for, or the input already has the alignments and templates. """
+    if isinstance(af3_input, list):
+        return True
+
+    def has(chain, key):
+        return chain.get(key) is not None or chain.get(key + 'Path') is not None
+
+    for kind, chain, _ in polymer_chains(af3_input):
+        if kind == 'protein' and not (has(chain, 'unpairedMsa') and has(chain, 'pairedMsa')
+                                      and chain.get('templates') is not None):
+            return True
+        if kind == 'rna' and not has(chain, 'unpairedMsa'):
+            return True
+    return False
+
+
+def copy_input(af3_input: Union[dict, list], source: str, destination: str) -> str:
+    """ Write the input to the job's directory, with copies of any files that it refers to.
+
+    The input may be on a disk that other machines can't see, and shouldn't change while the job is in the queue. """
+    af3_input = json.loads(json.dumps(af3_input))
+    copied = {}
+
+    def copy_reference(container: dict, key: str) -> None:
+        if not container.get(key):
+            return
+        path = os.path.join(source, container[key])
+        if not os.path.isfile(path):
+            raise ValueError(f'Your input refers to a file that does not exist: {path}')
+        if path not in copied:
+            # Keep the end of the name, as AlphaFold 3 uses the extension to recognize compressed files
+            copied[path] = f'{len(copied) + 1}_{os.path.basename(path)}'
+            shutil.copyfile(path, os.path.join(destination, copied[path]))
+        container[key] = copied[path]
+
+    if isinstance(af3_input, dict):
+        copy_reference(af3_input, 'userCCDPath')
+        for _, chain, _ in polymer_chains(af3_input):
+            copy_reference(chain, 'unpairedMsaPath')
+            copy_reference(chain, 'pairedMsaPath')
+            for template in chain.get('templates') or []:
+                copy_reference(template, 'mmcifPath')
+    json_path = os.path.join(destination, 'input.json')
+    write_json(json_path, af3_input)
+    return json_path
+
+
+# The options that the jobs need, stored in job.json
+JOB_OPTIONS = ('database', 'models', 'singularity_container', 'singularity_container_arm', 'cuda_dir', 'unified_memory',
+               'force', 'verbose', 'config', 'flash_attention_implementation', 'max_template_date', 'num_recycles',
+               'num_diffusion_samples', 'buckets', 'save_embeddings')
+
+
+def check_output_is_shared(output: str) -> None:
+    real_path = os.path.realpath(output)
+    for directory in LOCAL_DIRS:
+        if real_path == directory or real_path.startswith(directory + '/'):
+            raise RunError(f"The output directory '{output}' is on a disk that only this machine can see, and "
+                           f"AlphaFold 3 will run on another machine. Please choose a directory in your home directory "
+                           f"with --output-dir, for example:\n  --output-dir ~/alphafold3_results")
+
+
+def create_run(arguments, af3_input: Union[dict, list], input_file: str) -> Run:
+    """ Write everything needed to run a prediction to a new directory in JOBS_DIR. """
+    name = input_name(af3_input)
+    results = new_directory(arguments.output, safe_name(name))
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    directory = new_directory(JOBS_DIR, f'{safe_name(name)}-{stamp}')
+    try:
+        tokens = estimate_tokens(af3_input)
+        resources = {}
+        if arguments.run_data_pipeline and needs_alignment(af3_input):
+            resources[ALIGNMENT] = alignment_resources(af3_input)
+        if arguments.run_inference:
+            resources[INFERENCE] = inference_resources(tokens)
+
+        job = {
+            'name': name,
+            'safe_name': safe_name(name),
+            'input': input_file,
+            'results': results,
+            'tokens': tokens,
+            'submitted': time.time(),
+            'script': os.path.realpath(__file__),
+            'stages': list(resources),
+            'needs': {stage: _['needs'] for stage, _ in resources.items()},
+            'options': {option: getattr(arguments, option) for option in JOB_OPTIONS},
+        }
+        stages = {stage: {'state': 'waiting'} for stage in job['stages']}
+        run = Run(directory, job, {'state': 'active', 'message': '', 'stages': stages})
+
+        os.makedirs(run.path('logs'))
+        os.makedirs(run.path('input'))
+        copy_input(af3_input, os.path.dirname(input_file), run.path('input'))
+        # The jobs use a copy of this script, so that installing a new version doesn't affect those in the queue
+        shutil.copyfile(__file__, run.path('alphafold3.py'))
+        os.chmod(run.path('alphafold3.py'), 0o755)
+        for stage in job['stages']:
+            # The ARM container is only for the GH200, where the GPU is the reason to use it
+            arm = stage == INFERENCE and os.path.isfile(arguments.singularity_container_arm or '')
+            architectures = ['X86_64', 'aarch64'] if arm else ['X86_64']
+            write_text(run.path(f'{stage}.sub'), submit_description(run, stage, resources[stage], architectures))
+        write_text(run.path('finish.sub'), '# Not run: alphafold3.dag only uses this step for its script\n'
+                                           'executable = /bin/true\nqueue\n')
+        write_text(run.path('alphafold3.dag'), dag_description(run))
+        run.save_job()
+        run.update()
+    except BaseException:
+        discard_run(directory, results)
+        raise
+    return run
+
+
+def discard_run(directory: str, results: str) -> None:
+    """ Remove what create_run() made, when it couldn't be submitted. """
+    shutil.rmtree(directory, ignore_errors=True)
+    try:
+        status_file = os.path.join(results, 'STATUS')
+        if os.path.exists(status_file):
+            os.unlink(status_file)
+        os.rmdir(results)
+    except OSError as e:
+        logger.debug('Not removing %s: %s', results, e)
+
+
+def import_htcondor():
+    try:
+        import htcondor2
+    except ImportError as e:
+        raise RunError(f'The HTCondor Python library (htcondor2) is not available on this machine, so AlphaFold 3 jobs '
+                       f'can\'t be submitted or checked from here: {e}. Please report this to NMRbox '
+                       f'support.') from None
+    return htcondor2
+
+
+def submit_run(run: Run) -> None:
+    htcondor = import_htcondor()
+    # DAGMan runs on the access point, in the directory it's submitted from
+    previous_directory = os.getcwd()
+    os.chdir(run.directory)
+    try:
+        description = htcondor.Submit.from_dag('alphafold3.dag', {'BatchName': f'alphafold3 {run.job["safe_name"]}'})
+        result = htcondor.Schedd().submit(description)
+    finally:
+        os.chdir(previous_directory)
+    run.job['cluster'] = result.cluster()
+    run.save_job()
+    run.write_status_file()
+    logger.info('user=%s submitted cluster=%s tokens=%s stages=%s', getpass.getuser(), run.job['cluster'],
+                run.job['tokens'], ','.join(run.job['stages']))
+
+
+def submit(arguments) -> None:
+    """ Submit the input to HTCondor. """
+    htcondor = import_htcondor()
+    for path, kind in ((arguments.singularity_container, 'container'), (arguments.database, 'database'),
+                       (arguments.models, 'model parameters')):
+        if not os.path.exists(path):
+            raise IOError(f"The AlphaFold 3 {kind} '{path}' does not exist.")
+    check_output_is_shared(arguments.output)
+    check_output_is_shared(STATE_DIR)
+
+    # Check everything before submitting anything
+    predictions = load_predictions(arguments)
+    for af3_input, _ in predictions:
+        name = input_name(af3_input)
+        if not arguments.run_data_pipeline and needs_alignment(af3_input):
+            raise ValueError(f'The input for \'{name}\' doesn\'t have alignments and templates for all of its chains, '
+                             f'so it can\'t be used with --no_data_pipeline.')
+        if not arguments.run_inference and not needs_alignment(af3_input):
+            raise ValueError(f'The input for \'{name}\' already has alignments and templates for all of its chains, so '
+                             f'there is nothing to do with --no_inference.')
+
+    make_output_dir(arguments.output)
+    os.makedirs(JOBS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(JAX_CACHE_DIR, exist_ok=True)
+    is_fasta = not os.path.isdir(arguments.input) and not arguments.input.lower().endswith('.json')
+    for af3_input, input_file in predictions:
+        run = create_run(arguments, af3_input, input_file)
+        try:
+            submit_run(run)
+        except (htcondor.HTCondorException, OSError, RuntimeError) as e:
+            discard_run(run.directory, run.job['results'])
+            raise RunError(f'HTCondor did not accept the job for {run.job["name"]}: {e}') from None
+        if is_fasta:
+            write_converted_input(af3_input, run.job['results'])
+        print(f'Submitted {run.job["name"]} to HTCondor as job {run.job["cluster"]}. You can log out, and it will '
+              f'continue. Progress is written to {os.path.join(run.job["results"], "STATUS")}')
+        if run.job['tokens'] > MAX_TOKENS_80GB and arguments.run_inference:
+            print(f'  Warning: this input has about {run.job["tokens"]} tokens. AlphaFold 3 is only known to work up '
+                  f'to {MAX_TOKENS_80GB} tokens, so it may be very slow or run out of memory.')
+
+
+# The values of JobStatus in HTCondor
+IDLE, RUNNING, REMOVED, COMPLETED, HELD, TRANSFERRING, SUSPENDED = range(1, 8)
+
+
+def query_queue() -> Dict[int, dict]:
+    """ Returns {DAG cluster: {'dag': job ad, 'stages': {stage: job ad}}} for the user's AlphaFold 3 runs. """
+    htcondor = import_htcondor()
+    attributes = ['ClusterId', 'JobStatus', 'JobUniverse', 'DAGManJobId', 'DAGNodeName', 'HoldReason',
+                  'HoldReasonCode', 'EnteredCurrentStatus', 'NumHolds']
+    queue = collections.defaultdict(lambda: {'dag': None, 'stages': {}})
+    for ad in htcondor.Schedd().query(constraint=f'Owner == "{getpass.getuser()}"', projection=attributes):
+        if ad.get('DAGManJobId') is not None and ad.get('DAGNodeName') in STAGE_TITLES:
+            queue[ad['DAGManJobId']]['stages'][ad['DAGNodeName']] = ad
+        else:
+            queue[ad['ClusterId']]['dag'] = ad
+    return queue
+
+
+def live_summary(run: Run, stage: str, ad: dict) -> Optional[str]:
+    """ Describe a job in the queue, if HTCondor knows more than the job itself could record. """
+    waited = format_duration(time.time() - ad.get('EnteredCurrentStatus', time.time()))
+    if ad['JobStatus'] == HELD:
+        if ad.get('HoldReasonCode') == 1:
+            return f'on hold. To continue, run: condor_release {ad["ClusterId"]}'
+        if ad.get('NumHolds', 0) > MAX_RETRIES:
+            return f'stopped by HTCondor, and won\'t be tried again: {ad.get("HoldReason")}'
+        return f'stopped by HTCondor, and will be tried again: {ad.get("HoldReason")}'
+    if ad['JobStatus'] == IDLE:
+        return f'in the queue for {waited}, waiting for a machine with {run.job["needs"][stage]}'
+    if ad['JobStatus'] == SUSPENDED:
+        return f'suspended for {waited}, because the machine is busy'
+    return None
+
+
+def refresh(run: Run, entry: Optional[dict]) -> str:
+    """ Bring the status of a run up to date with the queue. Returns the description. """
+    if entry is None or entry['dag'] is None:
+        # The jobs record the outcome before they leave the queue, so read it again before drawing conclusions
+        run.reload_status()
+        if not run.finished and time.time() - run.job['submitted'] > 60:
+            run.update(state='failed', message='This prediction is no longer in the HTCondor queue, but did not '
+                                               'finish. Please submit it again.')
+        return run.describe()
+
+    live = {}
+    for stage, ad in entry['stages'].items():
+        summary = live_summary(run, stage, ad)
+        if summary:
+            live[stage] = summary
+    if entry['dag']['JobStatus'] != RUNNING:
+        # What submits the jobs isn't running, so the next job won't start, even if a machine is free
+        if entry['dag']['JobStatus'] == HELD:
+            summary = f'on hold. To continue, run: condor_release {run.job["cluster"]}'
+        else:
+            summary = 'waiting for HTCondor to start this prediction'
+        for stage in run.job['stages']:
+            if run.status['stages'][stage]['state'] != 'done' and stage not in entry['stages']:
+                live[stage] = summary
+                break
+    run.write_status_file(live)
+    return run.describe(live)
+
+
+def show_status() -> None:
+    """ Print the status of the user's runs, and refresh their STATUS files. """
+    queue, queue_error = {}, None
+    runs = []
+    for directory in sorted(os.listdir(JOBS_DIR)) if os.path.isdir(JOBS_DIR) else []:
+        try:
+            run = Run.load(os.path.join(JOBS_DIR, directory))
+        except (OSError, ValueError, KeyError) as e:
+            logger.debug('Skipping %s: %s', directory, e)
+            continue
+        # Without a job number, it's still being submitted
+        if 'cluster' in run.job and not (run.finished and
+                                         time.time() - run.status['updated'] > SHOW_FINISHED_DAYS * 24 * 3600):
+            runs.append(run)
+    runs.sort(key=lambda _: _.job['submitted'])
+
+    if any(not run.finished for run in runs):
+        try:
+            queue = query_queue()
+        except Exception as e:  # The library raises several unrelated types
+            queue_error = e
+
+    if not runs:
+        print(f'You have no AlphaFold 3 predictions in progress, and none that finished in the last '
+              f'{SHOW_FINISHED_DAYS} days.')
+        return
+    active = []
+    for run in runs:
+        if run.finished:
+            continue
+        description = run.describe() if queue_error else refresh(run, queue.get(run.job['cluster']))
+        if not run.finished:
+            active.append(description)
+    for description in active:
+        print('\n' + '-' * 80 + '\n' + '\n'.join(_ for _ in description.splitlines()
+                                                 if not _.startswith('This file is updated')).rstrip())
+    finished = [run for run in runs if run.finished]
+    if finished:
+        print('\n' + '-' * 80 + f'\nFinished in the last {SHOW_FINISHED_DAYS} days:')
+        for run in finished:
+            print(f'  {format_time(run.status["updated"])}  {run.headline():<10} {run.job["name"]}: '
+                  f'{run.job["results"]}')
+            if run.status['state'] == 'failed':
+                print(f'{"":20}The reason is in the STATUS file in that directory.')
+    if queue_error:
+        print(f'\nWarning: HTCondor could not be reached, so this may be out of date: {queue_error}')
+
+
+# What AlphaFold 3 prints at each step, and what to show for it
+PROGRESS = (
+    (re.compile(r'Running data pipeline for chain (\S+?)\.\.\.'), 'searching for sequences similar to chain {0}'),
+    (re.compile(r'Getting protein templates for sequence'), 'searching for templates'),
+    (re.compile(r'Checking that model parameters can be loaded'), 'loading the model'),
+    (re.compile(r'Featurising data with'), 'preparing the input for the model'),
+    (re.compile(r'Running model inference with seed (\d+)\.\.\.'), 'predicting with seed {0} ({count} of {seeds})'),
+    (re.compile(r'Writing outputs with'), 'writing the results'),
+)
+
+
+def explain_failure(lines: List[str]) -> str:
+    """ Turn the end of the AlphaFold 3 output into a message for the user. """
+    text = '\n'.join(lines)
+    if 'RESOURCE_EXHAUSTED' in text or 'CUDA_ERROR_OUT_OF_MEMORY' in text:
+        message = 'AlphaFold 3 ran out of GPU memory. The input is probably too large.'
+    else:
+        message = 'AlphaFold 3 stopped with an error.'
+    return message + ' The end of its output was:\n' + '\n'.join('  ' + _[:300] for _ in lines[-12:])
+
+
+def stage_command(run: Run, stage: str, arguments) -> List[str]:
+    """ Check this machine, and build the AlphaFold 3 command for a stage. """
+    try:
+        check_paths(arguments)
+    except OSError as e:
+        raise RunError(f'{e} This is a problem with the machine {socket.gethostname()}.',
+                       EXIT_MACHINE_PROBLEM) from None
+    gpu_info = choose_gpu_settings(arguments, run.job['tokens'])
+
+    results, name = run.job['results'], run.job['safe_name']
+    if stage == INFERENCE and ALIGNMENT in run.job['stages']:
+        host_input = os.path.join(results, f'{name}_data.json')
+        json_path = f'{CONTAINER_OUTPUT}/{name}/{name}_data.json'
+    else:
+        host_input = json_path = run.path('input', 'input.json')
+    # It can take a moment for files written on another machine to show up
+    for _ in range(12):
+        if os.path.isfile(host_input):
+            break
+        time.sleep(5)
+    else:
+        raise RunError(f'The input file {host_input} is missing.')
+
+    # AlphaFold 3 always writes to a directory named after the input, which may not be the name of our directory
+    binds = [f'{results}:{CONTAINER_OUTPUT}/{name}', f'{run.directory}:{run.directory}:ro']
+    alphafold_arguments = ['--json_path', json_path, '--output_dir', CONTAINER_OUTPUT, '--force_output_dir']
+    if stage == INFERENCE:
+        os.makedirs(JAX_CACHE_DIR, exist_ok=True)
+        binds.append(JAX_CACHE_DIR)
+        alphafold_arguments.extend(['--jax_compilation_cache_dir', JAX_CACHE_DIR])
+    command = build_command(arguments, gpu_info, binds, alphafold_arguments)
+    # Otherwise the output only arrives once there is a lot of it
+    command[2:2] = ['--env', 'PYTHONUNBUFFERED=1']
+    return command
+
+
+def run_stage(run: Run, stage: str) -> int:
+    """ Run one stage, from an HTCondor job. Returns the exit code, which decides whether HTCondor tries it again. """
+    arguments = argparse.Namespace(**run.job['options'])
+    arguments.run_data_pipeline = stage == ALIGNMENT
+    arguments.run_inference = stage == INFERENCE
+    host = socket.gethostname().split('.')[0]
+    run.update(stage, {'state': 'running', 'host': host, 'started': time.time(), 'detail': '', 'error': ''})
+
+    try:
+        command = stage_command(run, stage, arguments)
+    except (RunError, OSError) as e:
+        exit_code = getattr(e, 'exit_code', 1)
+        print(e)
+        retry = RETRY_EXIT_CODES[0] <= exit_code <= RETRY_EXIT_CODES[1]
+        run.update(stage, {'state': 'retrying' if retry else 'failed', 'ended': time.time(), 'error': str(e)})
+        return exit_code
+
+    print(f'Executing command on {socket.gethostname()}: {" ".join(command)}', flush=True)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+
+    def interrupted(*_):
+        # HTCondor is removing the job from this machine. It stops everything that is still running shortly after this.
+        run.update(stage, {'state': 'interrupted', 'ended': time.time()})
+        process.terminate()
+        os._exit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, interrupted)
+
+    with open(run.path('input', 'input.json')) as fp:
+        af3_input = json.load(fp)
+    seeds = len((af3_input[0] if isinstance(af3_input, list) else af3_input).get('modelSeeds') or [1])
+    seeds_started = 0
+    last_lines = collections.deque(maxlen=40)
+    container_results = f'{CONTAINER_OUTPUT}/{run.job["safe_name"]}'
+    for line in process.stdout:
+        line = line.rstrip('\n').replace(container_results, run.job['results'])
+        print(line, flush=True)
+        if line.strip():
+            last_lines.append(line)
+        for pattern, text in PROGRESS:
+            match = pattern.search(line)
+            if match:
+                seeds_started += '{count}' in text
+                run.update(stage, {'detail': text.format(*match.groups(), count=seeds_started, seeds=seeds)})
+    exit_code = process.wait()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    if exit_code == 0:
+        run.update(stage, {'state': 'done', 'ended': time.time(), 'detail': ''})
+        return 0
+    error = explain_failure(list(last_lines))
+    if exit_code == 255:
+        # Singularity's own exit code for when it can't start the container
+        run.update(stage, {'state': 'retrying', 'ended': time.time(), 'error': error})
+        return EXIT_MACHINE_PROBLEM
+    if exit_code in (-signal.SIGKILL, 128 + signal.SIGKILL):
+        # HTCondor holds the job if it used more memory than it requested, and then starts it again with more
+        run.update(stage, {'state': 'interrupted', 'ended': time.time(),
+                           'error': 'AlphaFold 3 was killed, most likely because the machine ran out of memory.'})
+        return 128 + signal.SIGKILL
+    run.update(stage, {'state': 'failed', 'ended': time.time(), 'error': error})
+    return 1
+
+
+def give_up_reason(run: Run) -> str:
+    """ Find why HTCondor last held a job of this run in its log, if it was held too often and removed for that. """
+    try:
+        with open(run.path('logs', 'condor.log')) as fp:
+            lines = [_.strip() for _ in fp]
+    except OSError:
+        return ''
+    reason = ''
+    for line, following in zip(lines, lines[1:]):
+        if re.match(r'012 \(', line):
+            reason = following
+    return reason if any('PeriodicRemove expression' in _ for _ in lines) else ''
+
+
+def finish(run: Run, dag_status: int) -> int:
+    """ Record the outcome, once all jobs are finished. Runs on the access point. """
+    unfinished = [_ for _ in run.job['stages'] if run.status['stages'][_]['state'] != 'done']
+    if dag_status == 0 and not unfinished:
+        run.update(state='done', message='')
+        return 0
+    if dag_status == 4:
+        run.update(state='cancelled', message='This prediction was removed from the HTCondor queue before it finished.')
+        return 1
+    stage = unfinished[0] if unfinished else run.job['stages'][-1]
+    info = run.status['stages'][stage]
+    hold_reason = give_up_reason(run)
+    if hold_reason:
+        message = f'HTCondor stopped the job {MAX_RETRIES + 1} times. The last time, the reason was:\n  {hold_reason}'
+    elif info.get('error'):
+        message = info['error']
+    else:
+        message = 'The job stopped without an explanation. Please check the logs.'
+    run.update(stage, {'state': 'failed'}, state='failed', message=message)
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description='Predict structures with AlphaFold 3. This submits the prediction '
+                                                 'to HTCondor, which runs it on a suitable machine, and shows the '
+                                                 'progress of all your predictions. Run it without an input to only '
+                                                 'see the progress. The input may be a FASTA file of protein '
                                                  'sequences, an AlphaFold 3 input JSON file, or a directory of '
-                                                 'AlphaFold 3 input JSON files.')
+                                                 'AlphaFold 3 input JSON files, each of which is a separate '
+                                                 'prediction. If called from within an HTCondor job, it runs '
+                                                 'AlphaFold 3 directly.')
     parser.add_argument("--output-dir", "-o", action="store", default=".", dest='output',
-                        help='The path where the output data should be stored. Defaults to the current directory.')
+                        help='The directory for the results. Each prediction gets its own directory in it, with a '
+                             'STATUS file that shows the progress. It must be on a shared disk, such as your home '
+                             'directory, and not in /scratch or /tmp. Defaults to the current directory.')
     parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', help="Be verbose.")
-    parser.add_argument('--version', action='version', version='%(prog)s 3.0.0')
-    parser.add_argument('input', action="store", metavar='INPUT',
+    parser.add_argument('--version', action='version', version='%(prog)s 3.0.5')
+    parser.add_argument('input', action="store", metavar='INPUT', nargs='?', default=None,
                         help='The FASTA file, AlphaFold 3 JSON file, or directory of AlphaFold 3 JSON files to use for '
-                             'the calculation. JSON files must end in ".json".')
+                             'the calculation. JSON files must end in ".json". Leave this out to see the progress of '
+                             'your predictions.')
     parser.add_argument('-l', '--loglevel', default='WARNING', type=str.upper,
                         choices=['DEBUG', 'INFO', 'WARNING', 'WARN', 'ERROR', 'CRITICAL'],
                         help="Python logging level")
@@ -595,6 +1493,10 @@ if __name__ == "__main__":
     # policy, and every use is logged to syslog.
     advanced.add_argument('--admin-skip-condor-check', dest='admin_skip_condor_check', action='store_true',
                           default=False, help=argparse.SUPPRESS)
+    # Used by the jobs that this script submits
+    advanced.add_argument('--job-dir', action='store', default=None, help=argparse.SUPPRESS)
+    advanced.add_argument('--stage', choices=[ALIGNMENT, INFERENCE, 'finish'], default=None, help=argparse.SUPPRESS)
+    advanced.add_argument('--dag-status', type=int, default=0, help=argparse.SUPPRESS)
     advanced.add_argument('-f', '--force', dest='force', action='store_true', default=False,
                           help='Try to run even if the GPU has too little free memory, is too old, or fails the check '
                                'that it works. Not recommended, as either failure or extremely long run times are '
@@ -629,23 +1531,58 @@ if __name__ == "__main__":
     alphafold_group.add_argument("--save_embeddings", action="store_true", default=False,
                                  help='Save the final trunk single and pair embeddings in the output.')
 
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
+    setup_logging(args.loglevel)
+
+    if args.stage:
+        run = Run.load(args.job_dir)
+        if args.stage == 'finish':
+            return finish(run, args.dag_status)
+        log_condor_job()
+        return run_stage(run, args.stage)
+
+    run_directly = running_in_condor() or args.admin_skip_condor_check
+    if not args.input:
+        if run_directly:
+            parser.error('An input is required.')
+        show_status()
+        return 0
 
     if args.num_seeds < 1:
         parser.error('--num-seeds must be at least 1.')
     if not args.run_data_pipeline and not args.run_inference:
         parser.error('--no_data_pipeline and --no_inference cannot both be specified, as there would be nothing to do.')
 
-    setup_logging(args.loglevel)
-
-    verify_condor(skip_check=args.admin_skip_condor_check)
-
     # Get absolute paths (the container, database, and model paths are resolved later, as they may come from config)
-    args.output = abspath(args.output)
-    args.input = abspath(args.input)
+    args.output = abspath(os.path.expanduser(args.output))
+    args.input = abspath(os.path.expanduser(args.input))
     if not os.path.exists(args.input):
         parser.error(f"The input '{args.input}' does not exist.")
     if args.config:
         args.config = abspath(args.config)
+    resolve_paths(args)
 
-    run(args)
+    if not run_directly:
+        submit(args)
+        show_status()
+        return 0
+    if running_in_condor():
+        log_condor_job()
+    else:
+        # Leave a record in syslog of every bypass, since only NMRbox admins are permitted to use it
+        logger.warning('user=%s bypassed HTCondor with --admin-skip-condor-check', getpass.getuser())
+    run_here(args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RunError, ValueError, OSError) as error:
+        print(f'Error: {error}', file=sys.stderr)
+        sys.exit(getattr(error, 'exit_code', 1))
