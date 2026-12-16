@@ -10,3 +10,11 @@
 singularity_container = /public/jwedell/alphafold3/alphafold3/alphafold3.sif
 database = /public/jwedell/alphafold3/alphafold3_db
 models = /public/jwedell/alphafold3/models
+
+# Optional: look up alignments in the OSG MSA library before computing them. Leave this out to always compute them.
+#[msa_library]
+#url = https://
+# Only if the library requires a key for lookups. Everyone who runs alphafold3.py can read this file.
+#api_key =
+# Only if the library's certificate isn't signed by a well-known authority: the certificate of its own authority.
+#ca_certificate = /path/to/ca.pem

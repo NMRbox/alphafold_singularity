@@ -61,6 +61,23 @@ because of the machine, such as a broken GPU, is started again on another machin
 The submit files, HTCondor logs, and full AlphaFold 3 output of each prediction are in `~/.alphafold3/jobs`. The compiled
 model is cached in `~/.alphafold3/jax_cache`, which saves about two minutes for each prediction of a similar size.
 
+### Alignments from the OSG MSA library
+
+If a library is set in the config file, `alphafold3.py` checks whether the [OSG MSA
+library](https://github.com/osg-htc/msa-library) already has the alignment when submitting. If so, only the templates are
+left to search for, which needs 4 CPUs and 16GB of memory. With `"templates": []` in the input JSON, the CPU job is
+skipped completely. The `STATUS` file says where the alignment came from.
+
+- It's only used for predictions with one unique protein sequence (any number of copies, and with any ligands or nucleic
+  acids). The library doesn't have the paired MSAs that AlphaFold 3 uses to relate different proteins to each other, so
+  predictions with several proteins always get the full search.
+- The `_data.json` in the output of such a prediction has an empty paired MSA. Don't reuse it for a complex with other
+  proteins. Run those from the sequences instead.
+- Only a hash of the sequence is sent to the library. Nothing is ever uploaded to it.
+- Only alignments made with the AlphaFold 3 databases are used. Their checksum and query sequence are verified.
+- If the library can't be reached or doesn't have the sequence, the alignment is computed as usual.
+- It isn't used with `--no_msa_library`, `--no_inference`, or from within your own HTCondor job.
+
 ### From your own HTCondor job
 
 When called from within an HTCondor job, `alphafold3.py` runs AlphaFold 3 directly in that job, with both steps one after
@@ -71,6 +88,10 @@ the other, instead of submitting new jobs.
 The script lives in the AlphaFold 3 database directory, next to `alphafold3.sif` and a `models` directory containing the
 model parameters. For testing, copy `alphafold3.ini.example` to `alphafold3.ini` (or pass `--config`) to point at a
 different container, database, and model directory.
+
+To use the OSG MSA library, add an `[msa_library]` section with its `url` to `alphafold3.ini`, as shown in
+`alphafold3.ini.example`. An `api_key` can be added if lookups require one, but everyone who runs `alphafold3.py` can read
+that file. The key is never written to the job files or logs.
 
 It needs:
 - `python3.12` on all machines that submit or run jobs, with the HTCondor bindings (`htcondor2`) on those that submit.

@@ -1,6 +1,7 @@
 """Tests for alphafold3.py that need neither HTCondor nor the container. Run with: python3 -m unittest discover tests"""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -88,6 +89,90 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(af3.alignment_resources(af3_input(sequence='A' * 1500))['memory_gb'], 64)
 
 
+class LibraryTest(unittest.TestCase):
+    A3M = f'>query\n{SEQUENCE}\n>hit\nMRLV-IGabRFG\n'
+
+    def setUp(self):
+        self.arguments = argparse.Namespace(library_url='https://library', library_api_key='', use_msa_library=True,
+                                            library_ca_certificate='', run_data_pipeline=True, run_inference=True)
+
+    def use(self, *inputs, **library):
+        library = {'find': mock.DEFAULT, 'download': mock.DEFAULT, **library}
+        with mock.patch.multiple(af3.MsaLibrary, **library) as mocks:
+            if 'find' in mocks:
+                mocks['find'].return_value = {SEQUENCE: {'source': 'OSG-Generated', 'db_version': 'af3-dbs-2025-01'}}
+            if 'download' in mocks:
+                mocks['download'].return_value = self.A3M
+            return af3.use_library(self.arguments, [(_, '') for _ in inputs]), mocks
+
+    def test_hit_leaves_only_the_templates(self):
+        entry = af3_input()
+        used, _ = self.use(entry)
+        self.assertIn('OSG-Generated', used[0])
+        self.assertEqual(entry['sequences'][0]['protein']['unpairedMsa'], self.A3M)
+        self.assertEqual(entry['sequences'][0]['protein']['pairedMsa'], '')
+        self.assertTrue(af3.needs_alignment(entry))
+        self.assertTrue(af3.only_needs_templates(entry))
+        self.assertEqual(af3.alignment_resources(entry)['memory_gb'], 16)
+
+    def test_hit_without_templates_needs_no_search(self):
+        entry = af3_input(templates=[])
+        self.use(entry)
+        self.assertFalse(af3.needs_alignment(entry))
+
+    def test_different_proteins_are_always_searched(self):
+        entry = af3_input()
+        entry['sequences'].append({'protein': {'id': 'C', 'sequence': 'GGGG'}})
+        used, mocks = self.use(entry)
+        self.assertEqual(used, {})
+        mocks['find'].assert_not_called()
+
+    def test_own_alignments_and_options_are_respected(self):
+        self.assertEqual(self.use(af3_input(unpairedMsa='', pairedMsa=''))[0], {})
+        for option, value in (('use_msa_library', False), ('library_url', ''), ('run_inference', False)):
+            with mock.patch.object(self.arguments, option, value):
+                self.assertEqual(self.use(af3_input())[0], {}, option)
+
+    def test_problems_fall_back_to_the_search(self):
+        for error in (OSError('down'), ValueError('bad checksum'), KeyError('results')):
+            entry = af3_input()
+            self.assertEqual(self.use(entry, download=mock.Mock(side_effect=error))[0], {})
+            self.assertFalse(af3.only_needs_templates(entry))
+
+    def test_download_is_checked(self):
+        hit = {'osdf_uri': 'osdf:///x/a.a3m', 'a3m_sha256': hashlib.sha256(self.A3M.encode()).hexdigest()}
+        with mock.patch.object(af3, 'read_from_osdf', return_value=self.A3M.encode()):
+            self.assertEqual(af3.MsaLibrary.download(hit, SEQUENCE), self.A3M)
+            with self.assertRaises(ValueError):
+                af3.MsaLibrary.download(hit, 'OTHER')
+            with self.assertRaises(ValueError):
+                af3.MsaLibrary.download(dict(hit, a3m_sha256='0' * 64), SEQUENCE)
+
+    def test_servers_that_fail_are_skipped(self):
+        redirect = af3.urllib.error.HTTPError('', 307, '', {'Link': '<https://a/x>; pri=1, <https://b/x>; pri=2'}, None)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'data'
+        with mock.patch.object(af3.urllib.request.OpenerDirector, 'open', side_effect=redirect), \
+                mock.patch.object(af3.urllib.request, 'urlopen', side_effect=[OSError('certificate'), response]) as get:
+            self.assertEqual(af3.read_from_osdf('/x'), b'data')
+        self.assertEqual([_.args[0] for _ in get.call_args_list], ['https://a/x', 'https://b/x'])
+
+    def test_a3m_format(self):
+        for a3m in ('', SEQUENCE, f'>q\n{SEQUENCE}\n>h\nMRL\n', f'>q\n{SEQUENCE}\n>h\n'):
+            with self.assertRaises(ValueError):
+                af3.check_a3m(a3m, SEQUENCE)
+
+    def test_key_is_not_shown_in_errors(self):
+        self.arguments.library_api_key = 'secret\nkey'
+        with mock.patch('builtins.print') as output:
+            self.assertEqual(af3.use_library(self.arguments, [(af3_input(), '')]), {})
+        self.assertNotIn('secret', str(output.call_args))
+
+    def test_https_is_required(self):
+        with self.assertRaises(ValueError):
+            af3.MsaLibrary('http://library')
+
+
 class SubmissionTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir=os.path.dirname(SCRIPT))
@@ -127,6 +212,13 @@ class SubmissionTest(unittest.TestCase):
         run = self.create(af3_input(unpairedMsa='', pairedMsa='', templates=[]))
         self.assertEqual(run.job['stages'], ['inference'])
         self.assertNotIn('PARENT', self.read(run, 'alphafold3.dag'))
+
+    def test_template_search_after_a_library_hit(self):
+        entry = af3_input(unpairedMsa='', pairedMsa='')
+        run = af3.create_run(self.arguments, entry, '/in/test.json', 'from the library')
+        self.assertIn('1. Template search:', self.status_file(run))
+        self.assertIn('The sequence alignment is from the library.', self.status_file(run))
+        self.assertNotIn('api_key', self.read(run, 'job.json'))
 
     def test_arm_only_with_its_container_and_for_inference(self):
         self.arguments.singularity_container_arm = SCRIPT

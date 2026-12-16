@@ -7,6 +7,8 @@ import csv
 import dataclasses
 import datetime
 import getpass
+import hashlib
+import http.client
 import json
 import logging
 import logging.handlers
@@ -16,10 +18,14 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import string
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from io import StringIO
 from os.path import abspath
 from typing import Dict, List, Optional, Tuple, Union
@@ -57,6 +63,7 @@ CONTAINER_OUTPUT = '/af3_output'
 
 ALIGNMENT, INFERENCE = 'alignment', 'inference'
 STAGE_TITLES = {ALIGNMENT: 'Sequence alignment', INFERENCE: 'Structure prediction'}
+TEMPLATES_TITLE = 'Template search'
 
 # How many times a job is started again after a problem with the machine, or after using too much memory
 MAX_RETRIES = 3
@@ -447,7 +454,7 @@ def resolve_paths(arguments):
     """ Determine container, database, and model paths. Priority: command line, then config file, then the
     production defaults. """
 
-    config = configparser.ConfigParser()
+    config = configparser.ConfigParser(interpolation=None)
     if arguments.config:
         if not os.path.isfile(arguments.config):
             raise IOError(f"The specified config file '{arguments.config}' does not exist.")
@@ -456,6 +463,10 @@ def resolve_paths(arguments):
         arguments.config = DEFAULT_CONFIG_FILE
         config.read(DEFAULT_CONFIG_FILE)
     config_section = config['alphafold3'] if config.has_section('alphafold3') else {}
+
+    library_section = config['msa_library'] if config.has_section('msa_library') else {}
+    for key in ('url', 'api_key', 'ca_certificate'):
+        setattr(arguments, f'library_{key}', library_section.get(key, ''))
 
     # A container given on the command line is the only one to use
     arguments.singularity_container_arm = '' if arguments.singularity_container else None
@@ -669,6 +680,160 @@ def write_converted_input(af3_input: dict, directory: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# MSA library
+#
+# The OSG MSA library (https://github.com/osg-htc/msa-library) has alignments that others have already computed. This
+# only looks them up, using a hash of the sequence. Nothing is uploaded, as that would make the user's sequence public.
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Where the alignments themselves are, which the library refers to with osdf:///path
+OSDF_URL = 'https://osdf-director.osg-htc.org'
+# Only use alignments made with the AlphaFold 3 databases. The library also has some from the AlphaFold 2 pipeline.
+LIBRARY_DB_PREFIX = 'af3-dbs-'
+# In order of preference. Any others come after these.
+LIBRARY_SOURCES = ('OSG-Generated',)
+LIBRARY_MAX_BYTES = 500 * 1024 ** 2
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuses redirects, as urllib would send the API key along to wherever they point."""
+
+    def redirect_request(self, *_):
+        return None
+
+
+class MsaLibrary:
+    def __init__(self, url: str, api_key: str = '', ca_certificate: str = ''):
+        if not url.startswith('https://'):
+            raise ValueError('The URL of the MSA library in the config file must start with https://')
+        # Python's own error for this would show the key
+        if not re.fullmatch(r'[!-~]*', api_key):
+            raise ValueError('The API key of the MSA library in the config file has spaces or unusual characters')
+        self.url = url.rstrip('/')
+        self.api_key = api_key
+        self.context = ssl.create_default_context(cafile=ca_certificate or None)
+
+    def find(self, sequences: List[str]) -> Dict[str, dict]:
+        """ Look up sequences. Returns the best alignment for each of those that the library has. """
+        by_hash = {hashlib.sha256(_.encode()).hexdigest(): _ for _ in sequences}
+        headers = {'Content-Type': 'application/json'}
+        if self.api_key:
+            headers['X-API-Key'] = self.api_key
+        request = urllib.request.Request(self.url + '/v1/query', headers=headers,
+                                         data=json.dumps({'seq_hashes': list(by_hash)}).encode())
+        opener = urllib.request.build_opener(NoRedirects, urllib.request.HTTPSHandler(context=self.context))
+        with opener.open(request, timeout=20) as response:
+            results = json.load(response)['results']
+        found = {}
+        for result in results:
+            hits = [_ for _ in result['hits'] if _['db_version'].startswith(LIBRARY_DB_PREFIX) and _.get('a3m_sha256')
+                    and _['osdf_uri'].startswith('osdf:///')]
+            if hits and result['seq_hash'] in by_hash:
+                # The newest databases, and then the preferred source
+                hits.sort(key=lambda _: (_['db_version'], _['source'] in LIBRARY_SOURCES), reverse=True)
+                found[by_hash[result['seq_hash']]] = hits[0]
+        return found
+
+    @staticmethod
+    def download(hit: dict, sequence: str) -> str:
+        """ Download an alignment, and check that it's intact and for this sequence. """
+        data = read_from_osdf(hit['osdf_uri'][len('osdf://'):])
+        if len(data) > LIBRARY_MAX_BYTES:
+            raise ValueError('the alignment is too large')
+        if hashlib.sha256(data).hexdigest() != hit['a3m_sha256']:
+            raise ValueError('the alignment does not match its checksum')
+        a3m = data.decode()
+        check_a3m(a3m, sequence)
+        return a3m
+
+
+def read_from_osdf(path: str) -> bytes:
+    """ Read a public file. Several servers have a copy, and those that don't work are skipped: some of them have a
+    certificate that isn't trusted everywhere. """
+    try:
+        with urllib.request.build_opener(NoRedirects).open(OSDF_URL + urllib.parse.quote(path), timeout=20) as response:
+            return response.read(LIBRARY_MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        if e.code not in (302, 307):
+            raise
+        # The director redirects to one server, and lists all of them in order of preference
+        servers = re.findall(r'<(https://[^>]+)>', e.headers.get('Link', '')) or [e.headers.get('Location', '')]
+    problem = OSError('no server has the alignment')
+    for url in servers:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read(LIBRARY_MAX_BYTES + 1)
+        except OSError as e:
+            logger.debug('Unable to download %s: %s', url, e)
+            problem = e
+    raise problem
+
+
+def check_a3m(a3m: str, sequence: str) -> None:
+    """ Check what AlphaFold 3 requires: the query comes first, and all rows have its length without insertions. """
+    rows = []
+    for line in a3m.splitlines():
+        if line.startswith('>'):
+            rows.append([])
+        elif line.strip():
+            if not rows:
+                raise ValueError('the alignment is not in the A3M format')
+            rows[-1].append(line.strip())
+    rows = [''.join(_) for _ in rows]
+    if not rows or rows[0] != sequence:
+        raise ValueError('the alignment is for another sequence')
+    for row in rows:
+        if not re.match(r'[A-Za-z-]+$', row) or len(re.sub('[a-z]', '', row)) != len(sequence):
+            raise ValueError('the alignment is not in the A3M format')
+
+
+def library_chain(af3_input: Union[dict, list]) -> Optional[dict]:
+    """ Returns the protein in this input that the library can be used for, if any.
+
+    The library only has unpaired MSAs. AlphaFold 3 ignores the paired MSA when there is only one unique protein
+    sequence, so nothing is lost then. With several, the paired MSA is what relates the proteins to each other, so those
+    always get the full search. """
+    if isinstance(af3_input, list):
+        return None
+    proteins = [chain for kind, chain, _ in polymer_chains(af3_input) if kind == 'protein']
+    if len(proteins) != 1 or not proteins[0].get('sequence') or proteins[0].get('templates'):
+        return None
+    if any(proteins[0].get(_) is not None for _ in ('unpairedMsa', 'unpairedMsaPath', 'pairedMsa', 'pairedMsaPath')):
+        return None
+    return proteins[0]
+
+
+def use_library(arguments, predictions: List[Tuple[Union[dict, list], str]]) -> Dict[int, str]:
+    """ Add alignments from the library to the inputs that can use them.
+
+    Returns a description of the alignment for each of these, by position. The library is only there to save time, so
+    with any problem, the predictions continue with the normal search. """
+    chains = {i: library_chain(af3_input) for i, (af3_input, _) in enumerate(predictions)}
+    chains = {i: chain for i, chain in chains.items() if chain}
+    # With --no_inference, the user wants the alignments themselves, which would be missing the paired MSA
+    if not chains or not arguments.library_url or not arguments.use_msa_library:
+        return {}
+    if not (arguments.run_data_pipeline and arguments.run_inference):
+        return {}
+
+    used, downloaded = {}, {}
+    try:
+        library = MsaLibrary(arguments.library_url, arguments.library_api_key, arguments.library_ca_certificate)
+        hits = library.find(sorted({chain['sequence'] for chain in chains.values()}))
+        for i, chain in chains.items():
+            sequence = chain['sequence']
+            if sequence not in hits:
+                continue
+            if sequence not in downloaded:
+                downloaded[sequence] = library.download(hits[sequence], sequence)
+            chain.update(unpairedMsa=downloaded[sequence], pairedMsa='')
+            used[i] = f'from the OSG MSA library ({hits[sequence]["source"]}, {hits[sequence]["db_version"]})'
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f'Note: the MSA library could not be used ({e}). Alignments it did not provide will be computed.')
+    return used
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Runs submitted to HTCondor
 #
 # Each prediction is one HTCondor DAG with up to two jobs: the alignment, which only needs CPUs, and then the structure
@@ -772,6 +937,9 @@ class Run:
             return 'waiting for the previous step'
         return f'in the queue, waiting for a machine with {self.job["needs"][stage]}'
 
+    def title(self, stage: str) -> str:
+        return self.job.get('titles', STAGE_TITLES)[stage]
+
     def headline(self) -> str:
         state = self.status['state']
         if state == 'active':
@@ -792,7 +960,9 @@ class Run:
                 summary = live[stage]
             elif self.finished and self.status['stages'][stage]['state'] not in ('done', 'failed'):
                 summary = 'not finished'
-            lines.append(f'  {number}. {STAGE_TITLES[stage] + ":":<23}{summary}')
+            lines.append(f'  {number}. {self.title(stage) + ":":<23}{summary}')
+        if self.job.get('alignment_source'):
+            lines.extend(['', f'The sequence alignment is {self.job["alignment_source"]}.'])
         if self.status.get('message'):
             lines.extend(['', self.status['message']])
         lines.extend(['',
@@ -826,8 +996,18 @@ def job_path() -> str:
     return ':'.join(directories)
 
 
+PREFER_CPU_MACHINES = '''# Leave the machines with GPUs to the jobs that need them, if possible
+rank = ifThenElse((TARGET.TotalGPUs ?: 0) == 0, 1000, 0)'''
+
+
 def alignment_resources(af3_input: Union[dict, list]) -> dict:
     """ AlphaFold 3 recommends 64GB of memory, but that's for long chains. """
+    if only_needs_templates(af3_input):
+        return {
+            'memory_gb': 16,
+            'needs': '4 free CPUs and 16 GB of memory',
+            'lines': ['request_cpus = 4', 'request_disk = 5GB', '', PREFER_CPU_MACHINES],
+        }
     chains = [(kind, len(chain.get('sequence', ''))) for kind, chain, _ in polymer_chains(af3_input)]
     demanding = any(kind == 'rna' or length > 1000 for kind, length in chains if kind != 'dna')
     memory_gb = 64 if demanding else 32
@@ -838,8 +1018,7 @@ def alignment_resources(af3_input: Union[dict, list]) -> dict:
             'request_cpus = 8',
             'request_disk = 20GB',
             '',
-            '# Leave the machines with GPUs to the jobs that need them, if possible',
-            'rank = ifThenElse((TARGET.TotalGPUs ?: 0) == 0, 1000, 0)',
+            PREFER_CPU_MACHINES,
         ],
     }
 
@@ -884,7 +1063,7 @@ def submit_description(run: Run, stage: str, resources: dict, architectures: Lis
     architecture = ' || '.join(f'TARGET.Arch == "{_}"' for _ in architectures)
     first, last = RETRY_EXIT_CODES
     return '\n'.join([
-        f'# {STAGE_TITLES[stage]} for {run.job["name"]}, written by alphafold3.py',
+        f'# {run.title(stage)} for {run.job["name"]}, written by alphafold3.py',
         'universe = vanilla',
         f'executable = {run.path("alphafold3.py")}',
         f'arguments = {condor_quote_args(["--job-dir", run.directory, "--stage", stage])}',
@@ -985,21 +1164,28 @@ def input_name(af3_input: Union[dict, list]) -> str:
     return name
 
 
+def has_msas(kind: str, chain: dict) -> bool:
+    """ Whether a chain in the AlphaFold 3 dialect has all the MSAs that are used for its type. """
+    keys = {'protein': ('unpairedMsa', 'pairedMsa'), 'rna': ('unpairedMsa',)}.get(kind, ())
+    return all(chain.get(_) is not None or chain.get(_ + 'Path') is not None for _ in keys)
+
+
 def needs_alignment(af3_input: Union[dict, list]) -> bool:
     """ Whether there is anything to search for, or the input already has the alignments and templates. """
     if isinstance(af3_input, list):
         return True
-
-    def has(chain, key):
-        return chain.get(key) is not None or chain.get(key + 'Path') is not None
-
     for kind, chain, _ in polymer_chains(af3_input):
-        if kind == 'protein' and not (has(chain, 'unpairedMsa') and has(chain, 'pairedMsa')
-                                      and chain.get('templates') is not None):
+        if kind == 'protein' and not (has_msas(kind, chain) and chain.get('templates') is not None):
             return True
-        if kind == 'rna' and not has(chain, 'unpairedMsa'):
+        if kind == 'rna' and not has_msas(kind, chain):
             return True
     return False
+
+
+def only_needs_templates(af3_input: Union[dict, list]) -> bool:
+    """ Whether all that's left to search for is templates, which takes much less time than the alignments. """
+    return (isinstance(af3_input, dict) and needs_alignment(af3_input)
+            and all(has_msas(kind, chain) for kind, chain, _ in polymer_chains(af3_input)))
 
 
 def copy_input(af3_input: Union[dict, list], source: str, destination: str) -> str:
@@ -1048,7 +1234,7 @@ def check_output_is_shared(output: str) -> None:
                            f"with --output-dir, for example:\n  --output-dir ~/alphafold3_results")
 
 
-def create_run(arguments, af3_input: Union[dict, list], input_file: str) -> Run:
+def create_run(arguments, af3_input: Union[dict, list], input_file: str, alignment_source: str = '') -> Run:
     """ Write everything needed to run a prediction to a new directory in JOBS_DIR. """
     name = input_name(af3_input)
     results = new_directory(arguments.output, safe_name(name))
@@ -1071,6 +1257,8 @@ def create_run(arguments, af3_input: Union[dict, list], input_file: str) -> Run:
             'submitted': time.time(),
             'script': os.path.realpath(__file__),
             'stages': list(resources),
+            'titles': dict(STAGE_TITLES, **({ALIGNMENT: TEMPLATES_TITLE} if only_needs_templates(af3_input) else {})),
+            'alignment_source': alignment_source,
             'needs': {stage: _['needs'] for stage, _ in resources.items()},
             'options': {option: getattr(arguments, option) for option in JOB_OPTIONS},
         }
@@ -1163,15 +1351,18 @@ def submit(arguments) -> None:
     os.makedirs(JOBS_DIR, mode=0o700, exist_ok=True)
     os.makedirs(JAX_CACHE_DIR, exist_ok=True)
     is_fasta = not os.path.isdir(arguments.input) and not arguments.input.lower().endswith('.json')
-    for af3_input, input_file in predictions:
-        run = create_run(arguments, af3_input, input_file)
+    fasta_input = json.loads(json.dumps(predictions[0][0])) if is_fasta else None
+    from_library = use_library(arguments, predictions)
+    for i, (af3_input, input_file) in enumerate(predictions):
+        run = create_run(arguments, af3_input, input_file, from_library.get(i, ''))
         try:
             submit_run(run)
         except (htcondor.HTCondorException, OSError, RuntimeError) as e:
             discard_run(run.directory, run.job['results'])
             raise RunError(f'HTCondor did not accept the job for {run.job["name"]}: {e}') from None
         if is_fasta:
-            write_converted_input(af3_input, run.job['results'])
+            # Without the alignment, as that's only complete for this exact set of chains
+            write_converted_input(fasta_input, run.job['results'])
         print(f'Submitted {run.job["name"]} to HTCondor as job {run.job["cluster"]}. You can log out, and it will '
               f'continue. Progress is written to {os.path.join(run.job["results"], "STATUS")}')
         if run.job['tokens'] > MAX_TOKENS_80GB and arguments.run_inference:
@@ -1484,6 +1675,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help='The path to the directory containing the AlphaFold 3 model parameters.')
     advanced.add_argument("--cuda-dir", dest='cuda_dir', action="store", default=None,
                           help='The path to the CUDA library to use.')
+    advanced.add_argument('--no_msa_library', dest='use_msa_library', action='store_false',
+                          help='Always compute the sequence alignment, instead of first checking if the OSG MSA '
+                               'library already has it. The check sends a hash of the sequence to the library, not the '
+                               'sequence itself. Your sequences are never uploaded.')
     advanced.add_argument("--singularity-container", action="store", default=None, help=argparse.SUPPRESS)
     advanced.add_argument('--unified-memory', dest='unified_memory', action='store_true', help=argparse.SUPPRESS)
     advanced.add_argument('--no-unified-memory', dest='unified_memory', action='store_false', help=argparse.SUPPRESS)
