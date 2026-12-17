@@ -76,12 +76,26 @@ trap 'rm -f "$ARCHIVE"' EXIT
 "$CONTAINER_TOOL" save -o "$ARCHIVE" "$IMAGE_TAG"
 "$SINGULARITY" build --force "$SIF.tmp" "docker-archive://$ARCHIVE"
 
-# Sanity check that AlphaFold 3 is importable in the new container. Leave out the directories that Singularity is set up
-#  to mount, as those may only exist on the machines that run AlphaFold 3.
-if ! env -u SINGULARITY_BIND -u SINGULARITY_BINDPATH -u APPTAINER_BIND -u APPTAINER_BINDPATH \
-    "$SINGULARITY" exec --no-mount bind-paths "$SIF.tmp" python -c 'import alphafold3'; then
-  echo "The new container did not pass the check above, so it was left as $SIF.tmp" >&2
-  exit 1
+# Check that AlphaFold 3 can be imported in the new container, before it replaces the one that jobs use. Singularity may
+#  be set up to mount directories that only exist on the machines that run AlphaFold 3, so leave those out where possible
+#  (SingularityCE 3.11 or newer, or Apptainer). Where they can't be left out, the container can't be started here, and
+#  isn't checked.
+if CHECK_OUTPUT=$(env -u SINGULARITY_BIND -u SINGULARITY_BINDPATH -u APPTAINER_BIND -u APPTAINER_BINDPATH \
+    "$SINGULARITY" exec --no-mount bind-paths "$SIF.tmp" python -c 'import alphafold3' 2>&1); then
+  CHECK_STATUS=0
+else
+  CHECK_STATUS=$?
+fi
+if (( CHECK_STATUS != 0 )); then
+  grep -v "unknown mount type 'bind-paths'" <<< "$CHECK_OUTPUT" >&2 || true
+  if (( CHECK_STATUS == 255 )) && [[ $CHECK_OUTPUT == *"container creation failed"* ]]; then
+    echo "Warning: Singularity on this machine could not start the new container, as shown above, so it could not be" \
+      "checked. That's expected if it's set up to mount a directory that only exists on the machines that run" \
+      "AlphaFold 3." >&2
+  else
+    echo "The new container did not pass the check above, so it was left as $SIF.tmp" >&2
+    exit 1
+  fi
 fi
 
 mv "$SIF.tmp" "$SIF"
