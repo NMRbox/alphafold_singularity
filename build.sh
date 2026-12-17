@@ -10,6 +10,7 @@
 # alphafold3_aarch64.sif on ARM (the GH200), so that both can be in the same directory.
 #
 # Requires docker or podman (set CONTAINER_TOOL to choose) and singularity (or apptainer).
+# Docker 23 or newer also needs its buildx plugin (docker-buildx-plugin, or docker-buildx in the Ubuntu repositories).
 
 set -euo pipefail
 
@@ -66,8 +67,10 @@ export SINGULARITY_TMPDIR="$BUILD_DIR/singularity/tmp"
 export APPTAINER_TMPDIR="$BUILD_DIR/singularity/tmp"
 
 # Build the image from the upstream Dockerfile. The raised file descriptor limit is recommended upstream for
-#  RHEL-like systems, and is harmless elsewhere.
-"$CONTAINER_TOOL" build --ulimit nofile=65535:65535 -t "$IMAGE_TAG" -f "$AF3_SRC/docker/Dockerfile" "$AF3_SRC"
+#  RHEL-like systems, and is harmless elsewhere. The Dockerfile needs BuildKit, which Docker doesn't use by default if
+#  it's older than version 23 or is missing the buildx plugin (podman ignores the setting).
+DOCKER_BUILDKIT=1 "$CONTAINER_TOOL" build --ulimit nofile=65535:65535 -t "$IMAGE_TAG" \
+  -f "$AF3_SRC/docker/Dockerfile" "$AF3_SRC"
 
 # Convert the image to a Singularity image via an archive (works with both docker and podman, and doesn't need a
 #  local registry). Build to a temporary file so that a failed build doesn't clobber an existing container.
