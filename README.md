@@ -61,6 +61,19 @@ because of the machine, such as a broken GPU, is started again on another machin
 The submit files, HTCondor logs, and full AlphaFold 3 output of each prediction are in `~/.alphafold3/jobs`. The compiled
 model is cached in `~/.alphafold3/jax_cache`, which saves about two minutes for each prediction of a similar size.
 
+### Changing the submit files
+
+To change what HTCondor is asked for, write the submit files to a directory of your choice instead of submitting them:
+
+```
+./alphafold3.py input.json -o ~/alphafold3_results --write-submit-files ~/my_prediction
+# Edit alignment.sub and inference.sub in ~/my_prediction
+./alphafold3.py --submit ~/my_prediction
+```
+
+The directory must be new or empty, on a shared disk, and have no spaces in its path. The files only work in the
+directory they were written to, and each can be submitted once. The prediction then shows up like any other.
+
 ### Alignments from the OSG MSA library
 
 If a library is set in the config file, `alphafold3.py` checks whether the [OSG MSA

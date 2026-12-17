@@ -5,9 +5,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
+import warnings
 from unittest import mock
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'alphafold3.py')
@@ -219,6 +221,83 @@ class SubmissionTest(unittest.TestCase):
         self.assertIn('1. Template search:', self.status_file(run))
         self.assertIn('The sequence alignment is from the library.', self.status_file(run))
         self.assertNotIn('api_key', self.read(run, 'job.json'))
+
+    def prepare(self):
+        directory = os.path.join(self.home, 'mine')
+        return af3.create_run(self.arguments, af3_input(), '/in/test.json', directory=directory)
+
+    def submit_prepared(self, directory, error=None):
+        def submit_run(run):
+            if error:
+                raise error
+            run.job['cluster'] = 7
+            run.save_job()
+
+        library = mock.Mock(HTCondorException=KeyError)
+        with mock.patch.object(af3, 'import_htcondor', return_value=library), mock.patch('builtins.print'), \
+                mock.patch.object(af3, 'submit_run', submit_run):
+            af3.submit_prepared(directory)
+        return af3.Run.load(directory)
+
+    def test_prepared_files_are_submitted_later(self):
+        run = self.prepare()
+        self.assertEqual(run.directory, os.path.join(self.home, 'mine'))
+        self.assertFalse(os.path.exists(af3.JOBS_DIR))
+        self.assertIn('NOT SUBMITTED', self.status_file(run))
+        self.assertIn(f'alphafold3 --submit {run.directory}', self.status_file(run))
+        submitted = self.submit_prepared(run.directory)
+        self.assertIn('waiting for a machine with what alignment.sub asks for', self.status_file(submitted))
+        link, = os.listdir(af3.JOBS_DIR)
+        self.assertEqual(af3.Run.load(os.path.join(af3.JOBS_DIR, link)).job['submitted'], submitted.job['submitted'])
+        with self.assertRaisesRegex(af3.RunError, 'already submitted'):
+            self.submit_prepared(run.directory)
+
+    def test_directory_can_be_reused_after_emptying_it(self):
+        for _ in range(2):
+            run = self.prepare()
+            self.submit_prepared(run.directory)
+            self.assertEqual(len(os.listdir(af3.JOBS_DIR)), 1)
+            shutil.rmtree(run.directory)
+
+    def test_prepared_files_can_be_corrected(self):
+        run = self.prepare()
+        with self.assertRaisesRegex(af3.RunError, 'bad syntax'):
+            self.submit_prepared(run.directory, error=RuntimeError('bad syntax'))
+        self.assertEqual(os.listdir(af3.JOBS_DIR), [])
+        self.assertIn('NOT SUBMITTED', self.status_file(run))
+        self.submit_prepared(run.directory)
+
+    def test_mistake_in_a_submit_file_is_explained(self):
+        run = self.prepare()
+        self.assertEqual(af3.finish(run, 2), 1)
+        self.assertIn('If you changed alignment.sub, please check it for mistakes', self.status_file(run))
+
+    def test_prepared_files_do_not_work_elsewhere(self):
+        run = self.prepare()
+        moved = os.path.join(self.home, 'moved')
+        os.rename(run.directory, moved)
+        with self.assertRaisesRegex(af3.RunError, 'only work in the directory'):
+            self.submit_prepared(moved)
+        with self.assertRaises(af3.RunError):
+            self.submit_prepared(self.home)
+
+    def test_directory_for_submit_files(self):
+        af3.check_submit_files_directory(os.path.join(self.home, 'new'))
+        self.create()
+        for directory in (self.home, SCRIPT, self.home + '/with space', '/tmp/new'):
+            with self.assertRaises(af3.RunError):
+                af3.check_submit_files_directory(directory)
+
+    def test_only_the_runtime_warning_is_hidden(self):
+        known = 'Submit succeeded with warning: SCHEDD:0:QMGMT:0:As of Mar 26th, maximum runtime is set to 2 days'
+        for message, shown in ((known, 0), (known + '\nSomething else', 1), ('Something else', 1)):
+            library = mock.Mock()
+            library.Schedd().submit.side_effect = lambda _: warnings.warn(message) or mock.Mock(cluster=lambda: 7)
+            with mock.patch.object(af3, 'import_htcondor', return_value=library), \
+                    warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                af3.submit_run(self.create())
+            self.assertEqual([str(_.message) for _ in caught if _.category is UserWarning], [message] * shown)
 
     def test_arm_only_with_its_container_and_for_inference(self):
         self.arguments.singularity_container_arm = SCRIPT

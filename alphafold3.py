@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from io import StringIO
 from os.path import abspath
 from typing import Dict, List, Optional, Tuple, Union
@@ -55,6 +56,8 @@ MAX_TOKENS_80GB = 5120
 #  a shared filesystem, so it's also visible to the access point and to the machines that run the jobs.
 STATE_DIR = os.path.join(os.path.expanduser('~'), '.alphafold3')
 JOBS_DIR = os.path.join(STATE_DIR, 'jobs')
+# What users run, which is this script
+COMMAND = 'alphafold3'
 JAX_CACHE_DIR = os.path.join(STATE_DIR, 'jax_cache')
 # Directories that only exist on one machine, so jobs on other machines can't write results to them
 LOCAL_DIRS = ('/scratch', '/tmp', '/var/tmp', '/dev/shm', '/run')
@@ -869,7 +872,8 @@ def format_time(timestamp: float) -> str:
 
 
 class Run:
-    """ A prediction that was submitted to HTCondor, stored in a directory in JOBS_DIR.
+    """ A prediction that was submitted to HTCondor, stored in a directory in JOBS_DIR, or prepared for that with
+    --write-submit-files, and stored where the user chose.
 
     job.json is written once, when submitting. status.json is updated by whichever step is active, and rendered for the
     user as the STATUS file in the results directory. """
@@ -907,6 +911,9 @@ class Run:
         """ Change the status, and rewrite the STATUS file to match. """
         self.status.update(values, updated=time.time())
         if stage:
+            if self.status['state'] == 'prepared':
+                # It's running, so the user submitted it without this script
+                self.status['state'] = 'active'
             self.status['stages'][stage].update(stage_values)
         write_json(self.path('status.json'), self.status)
         self.write_status_file()
@@ -932,6 +939,8 @@ class Run:
             return f'could not run on {host}, and will be tried on another machine'
         if state == 'failed':
             return f'failed on {host}' if host else 'failed'
+        if self.status['state'] == 'prepared':
+            return 'not submitted'
         index = self.job['stages'].index(stage)
         if index > 0 and self.status['stages'][self.job['stages'][index - 1]]['state'] != 'done':
             return 'waiting for the previous step'
@@ -944,16 +953,17 @@ class Run:
         state = self.status['state']
         if state == 'active':
             return 'RUNNING' if any(_['state'] == 'running' for _ in self.status['stages'].values()) else 'WAITING'
-        return state.upper()
+        return 'NOT SUBMITTED' if state == 'prepared' else state.upper()
 
     def describe(self, live: Optional[Dict[str, str]] = None) -> str:
         """ The text of the STATUS file. live has what HTCondor reports now for each stage, where that says more. """
         live = live or {}
         lines = [f'AlphaFold 3 prediction: {self.job["name"]}',
                  f'Status:     {self.headline()}',
-                 f'As of:      {format_time(time.time())}',
-                 f'Submitted:  {format_time(self.job["submitted"])}',
-                 '']
+                 f'As of:      {format_time(time.time())}']
+        if self.job['submitted']:
+            lines.append(f'Submitted:  {format_time(self.job["submitted"])}')
+        lines.append('')
         for number, stage in enumerate(self.job['stages'], 1):
             summary = self.stage_summary(stage)
             if not self.finished and stage in live:
@@ -969,10 +979,12 @@ class Run:
                       f'Input:      {self.job["input"]} (about {self.job["tokens"]} tokens)',
                       f'Results:    {self.job["results"]}',
                       f'Full logs:  {self.path("logs")}'])
-        if not self.finished:
+        if self.status['state'] == 'prepared':
+            lines.append(f'To submit:  {COMMAND} --submit {self.directory}')
+        elif not self.finished:
             lines.extend([f'To cancel:  condor_rm {self.job.get("cluster", "")}', '',
                           f'This file is updated as the prediction progresses. To check on it yourself, run '
-                          f'{self.job["script"]} without any arguments.'])
+                          f'\'{COMMAND}\'.'])
         return '\n'.join(lines) + '\n'
 
 
@@ -1225,21 +1237,28 @@ JOB_OPTIONS = ('database', 'models', 'singularity_container', 'singularity_conta
                'num_diffusion_samples', 'buckets', 'save_embeddings')
 
 
-def check_output_is_shared(output: str) -> None:
+def check_output_is_shared(output: str, option: str = '--output-dir') -> None:
     real_path = os.path.realpath(output)
     for directory in LOCAL_DIRS:
         if real_path == directory or real_path.startswith(directory + '/'):
-            raise RunError(f"The output directory '{output}' is on a disk that only this machine can see, and "
+            raise RunError(f"The directory '{output}' is on a disk that only this machine can see, and "
                            f"AlphaFold 3 will run on another machine. Please choose a directory in your home directory "
-                           f"with --output-dir, for example:\n  --output-dir ~/alphafold3_results")
+                           f"with {option}, for example:\n  {option} ~/alphafold3_results")
 
 
-def create_run(arguments, af3_input: Union[dict, list], input_file: str, alignment_source: str = '') -> Run:
-    """ Write everything needed to run a prediction to a new directory in JOBS_DIR. """
+def create_run(arguments, af3_input: Union[dict, list], input_file: str, alignment_source: str = '',
+               directory: Optional[str] = None) -> Run:
+    """ Write everything needed to run a prediction to a new directory in JOBS_DIR.
+
+    With a directory, it's written there instead, for the user to change before submitting it. """
     name = input_name(af3_input)
     results = new_directory(arguments.output, safe_name(name))
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    directory = new_directory(JOBS_DIR, f'{safe_name(name)}-{stamp}')
+    prepare_only = directory is not None
+    if prepare_only:
+        os.makedirs(directory, exist_ok=True)
+    else:
+        directory = new_directory(JOBS_DIR, f'{safe_name(name)}-{stamp}')
     try:
         tokens = estimate_tokens(af3_input)
         resources = {}
@@ -1254,16 +1273,18 @@ def create_run(arguments, af3_input: Union[dict, list], input_file: str, alignme
             'input': input_file,
             'results': results,
             'tokens': tokens,
-            'submitted': time.time(),
-            'script': os.path.realpath(__file__),
+            'submitted': None if prepare_only else time.time(),
             'stages': list(resources),
             'titles': dict(STAGE_TITLES, **({ALIGNMENT: TEMPLATES_TITLE} if only_needs_templates(af3_input) else {})),
             'alignment_source': alignment_source,
             'needs': {stage: _['needs'] for stage, _ in resources.items()},
             'options': {option: getattr(arguments, option) for option in JOB_OPTIONS},
         }
+        if prepare_only:
+            job['prepared_in'] = directory
         stages = {stage: {'state': 'waiting'} for stage in job['stages']}
-        run = Run(directory, job, {'state': 'active', 'message': '', 'stages': stages})
+        state = 'prepared' if prepare_only else 'active'
+        run = Run(directory, job, {'state': state, 'message': '', 'stages': stages})
 
         os.makedirs(run.path('logs'))
         os.makedirs(run.path('input'))
@@ -1316,7 +1337,11 @@ def submit_run(run: Run) -> None:
     os.chdir(run.directory)
     try:
         description = htcondor.Submit.from_dag('alphafold3.dag', {'BatchName': f'alphafold3 {run.job["safe_name"]}'})
-        result = htcondor.Schedd().submit(description)
+        with warnings.catch_warnings():
+            # The access point says this for every job. Only hide it if it's the only warning.
+            warnings.filterwarnings('ignore', r'Submit succeeded with warning: [^|\n]*maximum runtime is set to '
+                                              r'[^|\n]*$')
+            result = htcondor.Schedd().submit(description)
     finally:
         os.chdir(previous_directory)
     run.job['cluster'] = result.cluster()
@@ -1326,9 +1351,87 @@ def submit_run(run: Run) -> None:
                 run.job['tokens'], ','.join(run.job['stages']))
 
 
-def submit(arguments) -> None:
-    """ Submit the input to HTCondor. """
+def check_submit_files_directory(directory: str) -> None:
+    """ Check that the files for HTCondor can be written to and used from this directory. """
+    if not re.fullmatch(r'[\w./+-]+', directory, re.ASCII):
+        raise RunError(f"The directory '{directory}' can't be used with --write-submit-files, because HTCondor doesn't "
+                       f"support spaces or special characters there.")
+    if os.path.exists(directory) and (not os.path.isdir(directory) or os.listdir(directory)):
+        raise RunError(f"'{directory}' already exists. Please choose a new or empty directory for "
+                       f"--write-submit-files.")
+    check_output_is_shared(directory, '--write-submit-files')
+
+
+def submit_prepared(directory: str) -> None:
+    """ Submit a prediction that was written with --write-submit-files, with the changes that the user made. """
     htcondor = import_htcondor()
+    try:
+        run = Run.load(directory)
+    except (OSError, ValueError) as e:
+        raise RunError(f"'{directory}' doesn't have a prediction that was written with --write-submit-files: "
+                       f"{e}") from None
+    if 'prepared_in' not in run.job:
+        raise RunError(f"'{directory}' was not written with --write-submit-files.")
+    if os.path.realpath(run.job['prepared_in']) != os.path.realpath(directory):
+        raise RunError(f"The files in '{directory}' only work in the directory they were written to, which is "
+                       f"'{run.job['prepared_in']}'. Please move them back, or use --write-submit-files again.")
+    if 'cluster' in run.job or run.status['state'] != 'prepared':
+        raise RunError(f"The prediction in '{directory}' was already submitted. To run it again, use "
+                       f"--write-submit-files with a new directory.")
+
+    run = Run(run.job['prepared_in'], run.job, run.status)
+    os.makedirs(run.job['results'], exist_ok=True)
+    os.makedirs(JOBS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(JAX_CACHE_DIR, exist_ok=True)
+    # The user may have changed what the jobs need
+    original_needs = run.job['needs']
+    run.job['needs'] = {stage: f'what {stage}.sub asks for' for stage in run.job['stages']}
+    run.job['submitted'] = time.time()
+    # This makes it show up with the other predictions. The directory may have been used before, and emptied since.
+    for name in os.listdir(JOBS_DIR):
+        link = os.path.join(JOBS_DIR, name)
+        if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(run.directory):
+            os.unlink(link)
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    link = new_directory(JOBS_DIR, f'{run.job["safe_name"]}-{stamp}')
+    os.rmdir(link)
+    os.symlink(run.directory, link)
+    try:
+        run.save_job()
+        run.update(state='active')
+        submit_run(run)
+    except (htcondor.HTCondorException, OSError, RuntimeError) as e:
+        # Leave it as it was, so that the user can correct it
+        os.unlink(link)
+        if os.path.exists(run.path('alphafold3.dag.condor.sub')):
+            os.unlink(run.path('alphafold3.dag.condor.sub'))
+        run.job.update(needs=original_needs, submitted=None)
+        run.save_job()
+        run.update(state='prepared')
+        raise RunError(f'HTCondor did not accept the job for {run.job["name"]}: {e}') from None
+    print_submitted(run)
+
+
+def print_submitted(run: Run) -> None:
+    print(f'Submitted {run.job["name"]} to HTCondor as job {run.job["cluster"]}. You can log out, and it will '
+          f'continue. Progress is written to {os.path.join(run.job["results"], "STATUS")}')
+
+
+def print_prepared(run: Run) -> None:
+    files = [f'{stage}.sub' for stage in run.job['stages']]
+    print(f'\nWrote the HTCondor submit files for {run.job["name"]}, without submitting them:')
+    for name in files:
+        print(f'  {run.path(name)}')
+    print(f'After making your changes, submit it with:\n  {COMMAND} --submit {run.directory}')
+
+
+def submit(arguments) -> int:
+    """ Submit the input to HTCondor, or only write the files for that. Returns the number of predictions. """
+    prepare_only = arguments.submit_files is not None
+    if prepare_only:
+        check_submit_files_directory(arguments.submit_files)
+    else:
+        htcondor = import_htcondor()
     for path, kind in ((arguments.singularity_container, 'container'), (arguments.database, 'database'),
                        (arguments.models, 'model parameters')):
         if not os.path.exists(path):
@@ -1354,20 +1457,24 @@ def submit(arguments) -> None:
     fasta_input = json.loads(json.dumps(predictions[0][0])) if is_fasta else None
     from_library = use_library(arguments, predictions)
     for i, (af3_input, input_file) in enumerate(predictions):
-        run = create_run(arguments, af3_input, input_file, from_library.get(i, ''))
-        try:
-            submit_run(run)
-        except (htcondor.HTCondorException, OSError, RuntimeError) as e:
-            discard_run(run.directory, run.job['results'])
-            raise RunError(f'HTCondor did not accept the job for {run.job["name"]}: {e}') from None
+        directory = arguments.submit_files
+        if prepare_only and os.path.isdir(arguments.input):
+            directory = new_directory(directory, safe_name(input_name(af3_input)))
+        run = create_run(arguments, af3_input, input_file, from_library.get(i, ''), directory)
+        if not prepare_only:
+            try:
+                submit_run(run)
+            except (htcondor.HTCondorException, OSError, RuntimeError) as e:
+                discard_run(run.directory, run.job['results'])
+                raise RunError(f'HTCondor did not accept the job for {run.job["name"]}: {e}') from None
         if is_fasta:
             # Without the alignment, as that's only complete for this exact set of chains
             write_converted_input(fasta_input, run.job['results'])
-        print(f'Submitted {run.job["name"]} to HTCondor as job {run.job["cluster"]}. You can log out, and it will '
-              f'continue. Progress is written to {os.path.join(run.job["results"], "STATUS")}')
+        (print_prepared if prepare_only else print_submitted)(run)
         if run.job['tokens'] > MAX_TOKENS_80GB and arguments.run_inference:
             print(f'  Warning: this input has about {run.job["tokens"]} tokens. AlphaFold 3 is only known to work up '
                   f'to {MAX_TOKENS_80GB} tokens, so it may be very slow or run out of memory.')
+    return len(predictions)
 
 
 # The values of JobStatus in HTCondor
@@ -1479,6 +1586,10 @@ def show_status() -> None:
                 print(f'{"":20}The reason is in the STATUS file in that directory.')
     if queue_error:
         print(f'\nWarning: HTCondor could not be reached, so this may be out of date: {queue_error}')
+
+
+def print_how_to_check(count: int) -> None:
+    print(f'\nTo check the status of {"this job" if count == 1 else "these jobs"}, run \'{COMMAND}\'.')
 
 
 # What AlphaFold 3 prints at each step, and what to show for it
@@ -1632,6 +1743,9 @@ def finish(run: Run, dag_status: int) -> int:
         message = f'HTCondor stopped the job {MAX_RETRIES + 1} times. The last time, the reason was:\n  {hold_reason}'
     elif info.get('error'):
         message = info['error']
+    elif 'prepared_in' in run.job and info['state'] == 'waiting':
+        message = (f'This job never started. If you changed {stage}.sub, please check it for mistakes. The messages '
+                   f'from HTCondor about it are in:\n  {run.path("alphafold3.dag.dagman.out")}')
     else:
         message = 'The job stopped without an explanation. Please check the logs.'
     run.update(stage, {'state': 'failed'}, state='failed', message=message)
@@ -1679,6 +1793,14 @@ def build_parser() -> argparse.ArgumentParser:
                           help='Always compute the sequence alignment, instead of first checking if the OSG MSA '
                                'library already has it. The check sends a hash of the sequence to the library, not the '
                                'sequence itself. Your sequences are never uploaded.')
+    advanced.add_argument('--write-submit-files', dest='submit_files', action='store', default=None, metavar='DIR',
+                          help='Write the HTCondor submit files to this new directory, instead of submitting the '
+                               'prediction, so that you can change them. It must be on a shared disk, such as your '
+                               'home directory. If the input is a directory, each prediction gets its own directory '
+                               'in it.')
+    advanced.add_argument('--submit', dest='submit_prepared', action='store', default=None, metavar='DIR',
+                          help='Submit a prediction that was written with --write-submit-files. Use this without an '
+                               'input or other options, as those were already set when the files were written.')
     advanced.add_argument("--singularity-container", action="store", default=None, help=argparse.SUPPRESS)
     advanced.add_argument('--unified-memory', dest='unified_memory', action='store_true', help=argparse.SUPPRESS)
     advanced.add_argument('--no-unified-memory', dest='unified_memory', action='store_false', help=argparse.SUPPRESS)
@@ -1742,6 +1864,18 @@ def main() -> int:
         return run_stage(run, args.stage)
 
     run_directly = running_in_condor() or args.admin_skip_condor_check
+    if args.submit_files is not None or args.submit_prepared is not None:
+        if run_directly:
+            parser.error('--write-submit-files and --submit can\'t be used from within an HTCondor job.')
+        if args.submit_prepared is not None and (args.input or args.submit_files is not None):
+            parser.error('--submit can\'t be used with an input or --write-submit-files.')
+        if args.submit_files is not None and not args.input:
+            parser.error('--write-submit-files requires an input.')
+    if args.submit_prepared is not None:
+        submit_prepared(abspath(os.path.expanduser(args.submit_prepared)))
+        show_status()
+        print_how_to_check(1)
+        return 0
     if not args.input:
         if run_directly:
             parser.error('An input is required.')
@@ -1758,13 +1892,17 @@ def main() -> int:
     args.input = abspath(os.path.expanduser(args.input))
     if not os.path.exists(args.input):
         parser.error(f"The input '{args.input}' does not exist.")
+    if args.submit_files is not None:
+        args.submit_files = abspath(os.path.expanduser(args.submit_files))
     if args.config:
         args.config = abspath(args.config)
     resolve_paths(args)
 
     if not run_directly:
-        submit(args)
-        show_status()
+        count = submit(args)
+        if args.submit_files is None:
+            show_status()
+            print_how_to_check(count)
         return 0
     if running_in_condor():
         log_condor_job()
