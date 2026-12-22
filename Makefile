@@ -6,6 +6,8 @@ BRANCH := $(shell git branch --show-current 2>/dev/null)
 VERS := $(patsubst v%,%,$(BRANCH))
 CONTROL := debian/control
 CONTROL_LINE := XB-Nmrbox-Version: $(VERS)
+# don't let uv pick up a pyproject.toml from a parent directory (e.g. /NMRbox)
+UV_RUN := uv run --no-project
 
 build: packaging/alphafold control check-script-version
 
@@ -17,7 +19,7 @@ check-version:
 
 # regenerated on every build so it always matches the branch version
 packaging/alphafold: FORCE | check-version
-	uv run packaging/makewrapper.py $(VERS)
+	$(UV_RUN) packaging/makewrapper.py $(VERS)
 
 # ensure debian/control carries the branch version
 control: | check-version
@@ -29,7 +31,8 @@ control: | check-version
 
 # alphafold.py --version prints "alphafold.py <version> (AlphaFold <commit>)"; it is edited by hand
 check-script-version: | check-version
-	@reported=$$(uv run alphafold.py --version | cut -d' ' -f2); \
+	@output=$$($(UV_RUN) alphafold.py --version) || { echo "alphafold.py --version failed" >&2; exit 1; }; \
+	reported=$$(cut -d' ' -f2 <<< "$$output"); \
 	if [[ "$$reported" != "$(VERS)" ]]; then \
 		echo "alphafold.py --version reports '$$reported', branch is $(VERS); update alphafold.py" >&2; \
 		exit 1; \
