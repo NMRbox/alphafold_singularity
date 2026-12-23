@@ -1,0 +1,4 @@
+tests/ /usr/software/alphafold
+alphafold.py /usr/software/alphafold
+packaging/README /usr/software/alphafold
+packaging/alphafold /usr/software/bin

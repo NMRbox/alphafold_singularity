@@ -24,6 +24,19 @@ from `git.scicore.unibas.ch`. Builds failed when that server was unreachable, so
 
 To check that an image can see the GPU: `singularity exec --nv alphafold.sif /opt/test_gpu.sh`
 
+## Debian package
+
+`debian/` builds `nmrbox-nmr-alphafold2`, which conflicts with and replaces the older `nmrbox-nmr-alphafold`.
+It installs `alphafold.py`, `tests/` and `packaging/README` into `/usr/software/alphafold`, and the
+`/usr/software/bin/alphafold` wrapper that runs `/reboxitory/data/alphafold/<version>/alphafold.sif`.
+The version comes from the git branch name (branch `v2.3.2.2` gives version `2.3.2.2`); `make` (run by
+`dh_auto_build`) fails if the branch isn't a version branch, generates the wrapper and
+makes `XB-Nmrbox-Version` in `debian/control` match. It also fails if `alphafold.py --version` reports a different
+version; that string (which includes the AlphaFold commit) is edited by hand. Requires `git` and `uv`.
+```
+dpkg-buildpackage -b -us -uc
+```
+
 ## Run AlphaFold
 ```
 ./alphafold.py /path/to/fasta/file

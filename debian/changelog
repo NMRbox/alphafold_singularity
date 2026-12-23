@@ -1,0 +1,67 @@
+nmrbox-nmr-alphafold2 (2-3-5) focal; urgency=medium
+
+  * Rename package to nmrbox-nmr-alphafold2; conflicts with and replaces
+    nmrbox-nmr-alphafold
+  * Build package from alphafold_singularity repository
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Tue, 22 Dec 2026 13:30:00 -0500
+
+nmrbox-nmr-alphafold (2-3-4) focal; urgency=medium
+
+  *  2.2.3.2
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Tue, 22 Dec 2026 13:23:18 -0500
+
+nmrbox-nmr-alphafold (2-3-3) focal; urgency=medium
+
+  * Bug fix HTCondor wrapper
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Mon, 16 Nov 2026 15:16:39 -0500
+
+nmrbox-nmr-alphafold (2-3-2) focal; urgency=medium
+
+  *  Update wrapper to verify running via HTCondor
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Tue, 21 Apr 2026 10:18:01 -0400
+
+nmrbox-nmr-alphafold (2-3-1) focal; urgency=medium
+
+  * New version
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Fri, 14 Apr 2023 14:19:51 -0400
+
+nmrbox-nmr-alphafold (2-2-0-4) focal; urgency=medium
+
+  * Replace maintenance scripts with debian/links
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Mon, 24 Oct 2022 11:34:34 -0400
+
+nmrbox-nmr-alphafold (2-2-0-3) focal; urgency=medium
+
+  * Optimize for different GPUs
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Fri, 25 Mar 2022 12:35:42 -0400
+
+nmrbox-nmr-alphafold (2-2-0-2) focal; urgency=medium
+
+  * Put --database in python wrapper instead of bash
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Thu, 24 Mar 2022 08:55:05 -0400
+
+nmrbox-nmr-alphafold (2-2-0-1) unstable; urgency=medium
+
+  * set --database explictly
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Thu, 24 Mar 2022 06:26:42 -0400
+
+nmrbox-nmr-alphafold (2-2-0) focal; urgency=medium
+
+  * Update
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Wed, 23 Mar 2022 14:26:45 -0400
+
+nmrbox-nmr-alphafold (1-1) unstable; urgency=medium
+
+  * Initial release
+
+ -- Gerard Weatherby <gweatherby@uchc.edu>  Mon, 20 Dec 2021 12:44:28 -0500
