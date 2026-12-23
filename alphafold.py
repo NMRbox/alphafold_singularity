@@ -122,6 +122,10 @@ def get_gpu_information() -> GPUInfo:
             logger.debug('CUDA_VISIBLE_DEVICES=%r', gpu_in_use)
             try:
                 gpu_in_use = int(gpu_in_use)
+                # HTCondor sets CUDA_VISIBLE_DEVICES to 10000 for a job that didn't request a GPU, to hide the GPUs
+                if not 0 <= gpu_in_use < len(available_gpus):
+                    logger.debug('GPU index %d does not exist; this job was not assigned a GPU', gpu_in_use)
+                    return GPUInfo()
                 logger.debug('Selecting GPU by index %d', gpu_in_use)
                 return available_gpus[gpu_in_use]
             except ValueError:
@@ -229,7 +233,9 @@ def run(arguments):
     logger.debug('GPU check: name=%s memory_free=%s force=%s', gpu_info.name, gpu_info.memory_free, arguments.force)
     if not arguments.force and gpu_info.name == 'CPU':
         logger.debug('No GPU detected and --force not given; exiting')
-        print('AlphaFold requires a GPU and none was detected - please re-run on a machine with a GPU.')
+        print('AlphaFold requires a GPU, but this job was not given one. Add the line "request_gpus = 1" to your '
+              'HTCondor submit file and submit the job again. If your submit file already has that line, please '
+              f'report this message to NMRbox support, as the GPU on {socket.gethostname()} may not be working.')
         sys.exit(2)
 
     # Check that there is enough free GPU RAM to run
